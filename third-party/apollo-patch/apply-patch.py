@@ -333,6 +333,12 @@ endforeach()
 def patch_crypto_openssl4(root: Path) -> None:
     replace_exact(
         root / "src/crypto.cpp",
+        """    return {(const char *) asn1->data, (std::size_t) asn1->length};""",
+        """    return {(const char *) ASN1_STRING_get0_data(asn1), (std::size_t) ASN1_STRING_length(asn1)};""",
+        "crypto.cpp opaque ASN1_BIT_STRING access",
+    )
+    replace_exact(
+        root / "src/crypto.cpp",
         """    auto name = X509_get_subject_name(x509.get());
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const std::uint8_t *) cn.data(), cn.size(), -1, 0);
 
