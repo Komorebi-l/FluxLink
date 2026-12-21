@@ -30,7 +30,6 @@ jobs:
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-boost
             mingw-w64-ucrt-x86_64-cppwinrt
             mingw-w64-ucrt-x86_64-curl-winssl
             mingw-w64-ucrt-x86_64-MinHook
@@ -62,6 +61,10 @@ jobs:
           ICON_PATH="$(cygpath -m "$PWD/fluxlink/src-tauri/icons/icon.ico")"
           cmake -S apollo-src -B apollo-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DBOOST_LOCALE_ENABLE_ICU=OFF \
+            -DBOOST_LOCALE_ENABLE_ICONV=OFF \
+            -DBOOST_LOCALE_ENABLE_WINAPI=ON \
             -DSUNSHINE_ENABLE_TRAY=OFF \
             -DSUNSHINE_BUILD_WEB_UI=OFF \
             -DBUILD_DOCS=OFF \
