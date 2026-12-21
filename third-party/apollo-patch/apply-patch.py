@@ -330,6 +330,23 @@ endforeach()
     )
 
 
+def patch_crypto_openssl4(root: Path) -> None:
+    replace_exact(
+        root / "src/crypto.cpp",
+        """    auto name = X509_get_subject_name(x509.get());
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const std::uint8_t *) cn.data(), cn.size(), -1, 0);
+
+    X509_set_issuer_name(x509.get(), name);""",
+        """    X509_NAME *name = X509_NAME_new();
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const std::uint8_t *) cn.data(), cn.size(), -1, 0);
+
+    X509_set_subject_name(x509.get(), name);
+    X509_set_issuer_name(x509.get(), name);
+    X509_NAME_free(name);""",
+        "crypto.cpp OpenSSL 4.0 X509_NAME const fix",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("Usage: apply-patch.py <apollo-source-root>", file=sys.stderr)
@@ -351,6 +368,7 @@ def main() -> int:
         patch_sunshinesvc,
         patch_windows_misc,
         patch_boost_cmake,
+        patch_crypto_openssl4,
     ]
     for step in steps:
         step(root)
