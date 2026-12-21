@@ -294,6 +294,42 @@ def patch_windows_misc(root: Path) -> None:
     )
 
 
+def patch_boost_cmake(root: Path) -> None:
+    patch_script = root / "cmake/dependencies/patch_boost_cmake.cmake"
+    patch_script.write_text(
+        """file(GLOB boost_cmakelists "libs/*/CMakeLists.txt")
+foreach(f IN LISTS boost_cmakelists)
+    file(READ "${f}" content)
+    if(content MATCHES "source_group\\\\(")
+        string(REGEX REPLACE "source_group\\\\([^\\\\)]*\\\\)" "# patched source_group" content "${content}")
+        file(WRITE "${f}" "${content}")
+    endif()
+endforeach()
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    replace_exact(
+        root / "cmake/dependencies/Boost_Sunshine.cmake",
+        """    elseif(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24.0")
+        FetchContent_Declare(
+                Boost
+                URL ${BOOST_URL}
+                URL_HASH ${BOOST_HASH}
+                OVERRIDE_FIND_PACKAGE  # requires CMake 3.24+, but we have a macro to handle it for other versions
+        )""",
+        """    elseif(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24.0")
+        FetchContent_Declare(
+                Boost
+                URL ${BOOST_URL}
+                URL_HASH ${BOOST_HASH}
+                PATCH_COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_SOURCE_DIR}/cmake/dependencies/patch_boost_cmake.cmake"
+                OVERRIDE_FIND_PACKAGE  # requires CMake 3.24+, but we have a macro to handle it for other versions
+        )""",
+        "Boost_Sunshine.cmake PATCH_COMMAND",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("Usage: apply-patch.py <apollo-source-root>", file=sys.stderr)
@@ -314,6 +350,7 @@ def main() -> int:
         patch_entry_handler,
         patch_sunshinesvc,
         patch_windows_misc,
+        patch_boost_cmake,
     ]
     for step in steps:
         step(root)
