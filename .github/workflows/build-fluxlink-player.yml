@@ -1,0 +1,159 @@
+name: Build FluxLink Player (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      moonlight_ref:
+        description: "Upstream moonlight-stream/moonlight-qt tag or commit"
+        required: true
+        default: "v6.2.0"
+
+jobs:
+  build-fluxlink-player:
+    runs-on: windows-2025
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout FluxLink
+        uses: actions/checkout@v4
+        with:
+          path: fluxlink
+
+      - name: Clone moonlight-qt source
+        shell: pwsh
+        env:
+          MOONLIGHT_REF: ${{ inputs.moonlight_ref }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --branch $env:MOONLIGHT_REF --depth 1 --recurse-submodules --shallow-submodules `
+            https://github.com/moonlight-stream/moonlight-qt.git moonlight-src
+
+      - name: Replace icon with FluxLink icon
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item -LiteralPath 'fluxlink/src-tauri/icons/icon.ico' -Destination 'moonlight-src/app/moonlight.ico' -Force
+
+      - name: Download Windows dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location moonlight-src
+          try {
+            & powershell -ExecutionPolicy Bypass -File ./setup-deps.ps1
+            if ($LASTEXITCODE -ne 0) {
+              throw "setup-deps.ps1 failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Apply FluxLink Player white-label and hidden-start patch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & python fluxlink/third-party/moonlight-patch/apply-patch.py moonlight-src
+          if ($LASTEXITCODE -ne 0) {
+            throw "apply-patch.py failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          cache: true
+          set-env: false
+          add-tools-to-path: false
+          tools: tools_qtcreator_gui
+          version: "6.12.0"
+          aqtsource: "git+https://github.com/miurahr/aqtinstall.git@073e34d7c2ab4ae6961ed7cca690b3abd5ba5a7e"
+
+      - name: Build and stage fluxlink-player (x64 Release)
+        shell: cmd
+        env:
+          QT_PATH: ${{ runner.workspace }}\Qt\6.12.0\msvc2022_64\bin
+        run: |
+          setlocal enableDelayedExpansion
+          set "PATH=%QT_PATH%;%PATH%"
+          set "SOURCE_ROOT=%CD%\moonlight-src"
+          set "BUILD_FOLDER=%CD%\build-x64-release"
+          set "STAGE_FOLDER=%CD%\stage-player"
+
+          call "%SOURCE_ROOT%\scripts\find-vswhere.bat"
+          if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
+          for /f "usebackq delims=" %%i in (`!VSWHERE! -latest -property installationPath`) do (
+            call "%%i\VC\Auxiliary\Build\vcvarsall.bat" AMD64
+            set "VS_INSTALL=%%i"
+          )
+          for /f "usebackq delims=" %%i in (`!VSWHERE! -latest -find VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT`) do (
+            set "VC_REDIST_DLL_PATH=%%i"
+          )
+
+          mkdir "%BUILD_FOLDER%"
+          mkdir "%STAGE_FOLDER%"
+
+          set "CFLAGS=/GL"
+          set "CXXFLAGS=/GL"
+          set "LDFLAGS=/LTCG"
+
+          pushd "%BUILD_FOLDER%"
+          qmake.exe "%SOURCE_ROOT%\moonlight-qt.pro"
+          if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
+
+          set "JOM_CMD=nmake.exe"
+          if exist "%QT_PATH%\..\..\..\Tools\QtCreator\bin\jom\jom.exe" (
+            set "JOM_CMD=%QT_PATH%\..\..\..\Tools\QtCreator\bin\jom\jom.exe"
+          )
+          "!JOM_CMD!" release
+          if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
+          popd
+
+          copy "%BUILD_FOLDER%\app\release\fluxlink-player.exe" "%STAGE_FOLDER%\"
+          if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
+          copy "%BUILD_FOLDER%\AntiHooking\release\AntiHooking.dll" "%STAGE_FOLDER%\"
+          if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
+          copy "%SOURCE_ROOT%\libs\windows\lib\x64\*.dll" "%STAGE_FOLDER%\"
+          if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
+          copy "%SOURCE_ROOT%\app\SDL_GameControllerDB\gamecontrollerdb.txt" "%STAGE_FOLDER%\"
+          if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
+
+          set "WINDEPLOYQT_ARGS=--no-system-d3d-compiler --no-system-dxc-compiler --skip-plugin-types qmltooling,generic --no-ffmpeg"
+          set "WINDEPLOYQT_ARGS=!WINDEPLOYQT_ARGS! --no-quickcontrols2fusion --no-quickcontrols2imagine --no-quickcontrols2universal"
+          set "WINDEPLOYQT_ARGS=!WINDEPLOYQT_ARGS! --no-quickcontrols2fusionstyleimpl --no-quickcontrols2imaginestyleimpl --no-quickcontrols2universalstyleimpl --no-quickcontrols2windowsstyleimpl --no-quickcontrols2fluentwinui3styleimpl"
+
+          windeployqt.exe --dir "%STAGE_FOLDER%" --release --qmldir "%SOURCE_ROOT%\app\gui" --no-opengl-sw --no-compiler-runtime --no-sql !WINDEPLOYQT_ARGS! "%BUILD_FOLDER%\app\release\fluxlink-player.exe"
+          if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
+
+          if exist "%STAGE_FOLDER%\qml\QtQuick\Controls\Fusion" rmdir /s /q "%STAGE_FOLDER%\qml\QtQuick\Controls\Fusion"
+          if exist "%STAGE_FOLDER%\qml\QtQuick\Controls\Imagine" rmdir /s /q "%STAGE_FOLDER%\qml\QtQuick\Controls\Imagine"
+          if exist "%STAGE_FOLDER%\qml\QtQuick\Controls\Universal" rmdir /s /q "%STAGE_FOLDER%\qml\QtQuick\Controls\Universal"
+          if exist "%STAGE_FOLDER%\qml\QtQuick\Controls\Windows" rmdir /s /q "%STAGE_FOLDER%\qml\QtQuick\Controls\Windows"
+          if exist "%STAGE_FOLDER%\qml\QtQuick\Controls\FluentWinUI3" rmdir /s /q "%STAGE_FOLDER%\qml\QtQuick\Controls\FluentWinUI3"
+          if exist "%STAGE_FOLDER%\qml\QtQuick\NativeStyle" rmdir /s /q "%STAGE_FOLDER%\qml\QtQuick\NativeStyle"
+          if exist "%STAGE_FOLDER%\icuuc.dll" del "%STAGE_FOLDER%\icuuc.dll"
+
+          copy "%VC_REDIST_DLL_PATH%\*.dll" "%STAGE_FOLDER%\"
+          if !ERRORLEVEL! NEQ 0 exit /b !ERRORLEVEL!
+
+          if exist "%STAGE_FOLDER%\Moonlight.exe" (
+            echo ERROR: Moonlight.exe must not exist in stage-player
+            exit /b 1
+          )
+
+      - name: Archive player runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path 'stage-player/Moonlight.exe') {
+            throw 'stage-player/Moonlight.exe must not exist'
+          }
+          if (-not (Test-Path 'stage-player/fluxlink-player.exe')) {
+            throw 'stage-player/fluxlink-player.exe missing'
+          }
+          Compress-Archive -Path 'stage-player/*' -DestinationPath 'fluxlink-player-windows-x64.zip' -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fluxlink-player-windows-x64
+          path: fluxlink-player-windows-x64.zip
+          if-no-files-found: error
