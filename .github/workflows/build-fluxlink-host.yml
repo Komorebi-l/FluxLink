@@ -38,6 +38,7 @@ jobs:
             mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-nlohmann_json
+            mingw-w64-ucrt-x86_64-zlib
 
       - name: Clone Apollo source
         shell: msys2 {0}
@@ -73,7 +74,7 @@ jobs:
             -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Komorebi-l/FluxLink" \
             -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Komorebi-l/FluxLink/issues" \
             -DPROJECT_ICON_PATH="$ICON_PATH"
-          cmake --build apollo-build --target sunshine sunshinesvc audio-info dxgi-info -j"$(nproc)"
+          cmake --build apollo-build --target sunshine sunshinesvc audio-info dxgi-info -j"$(nproc)" -- -k 0
 
       - name: Stage white-labeled host runtime (no web UI)
         shell: msys2 {0}
