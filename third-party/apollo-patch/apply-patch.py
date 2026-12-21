@@ -294,6 +294,25 @@ def patch_windows_misc(root: Path) -> None:
     )
 
 
+def patch_windows_input(root: Path) -> None:
+    replace_exact(
+        root / "src/platform/windows/input.cpp",
+        """#ifdef __MINGW32__
+DECLARE_HANDLE(HSYNTHETICPOINTERDEVICE);
+WINUSERAPI HSYNTHETICPOINTERDEVICE WINAPI CreateSyntheticPointerDevice(POINTER_INPUT_TYPE pointerType, ULONG maxCount, POINTER_FEEDBACK_MODE mode);
+WINUSERAPI BOOL WINAPI InjectSyntheticPointerInput(HSYNTHETICPOINTERDEVICE device, CONST POINTER_TYPE_INFO *pointerInfo, UINT32 count);
+WINUSERAPI VOID WINAPI DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE device);
+#endif""",
+        """#if defined(__MINGW32__) && (!defined(NTDDI_VERSION) || !defined(NTDDI_WIN10_RS5) || NTDDI_VERSION < NTDDI_WIN10_RS5)
+DECLARE_HANDLE(HSYNTHETICPOINTERDEVICE);
+WINUSERAPI HSYNTHETICPOINTERDEVICE WINAPI CreateSyntheticPointerDevice(POINTER_INPUT_TYPE pointerType, ULONG maxCount, POINTER_FEEDBACK_MODE mode);
+WINUSERAPI BOOL WINAPI InjectSyntheticPointerInput(HSYNTHETICPOINTERDEVICE device, CONST POINTER_TYPE_INFO *pointerInfo, UINT32 count);
+WINUSERAPI VOID WINAPI DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE device);
+#endif""",
+        "input.cpp MinGW synthetic pointer API fallback",
+    )
+
+
 def patch_boost_cmake(root: Path) -> None:
     patch_script = root / "cmake/dependencies/patch_boost_cmake.cmake"
     patch_script.write_text(
@@ -374,6 +393,7 @@ def main() -> int:
         patch_entry_handler,
         patch_sunshinesvc,
         patch_windows_misc,
+        patch_windows_input,
         patch_boost_cmake,
         patch_crypto_openssl4,
     ]
