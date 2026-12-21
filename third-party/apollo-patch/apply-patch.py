@@ -354,6 +354,19 @@ def patch_crypto_openssl4(root: Path) -> None:
     )
 
 
+def patch_windows_input_mingw(root: Path) -> None:
+    replace_exact(
+        root / "src/platform/windows/input.cpp",
+        """#ifdef __MINGW32__
+DECLARE_HANDLE(HSYNTHETICPOINTERDEVICE);""",
+        """#ifdef __MINGW32__
+#if !defined(__MINGW64_VERSION_MAJOR) || __MINGW64_VERSION_MAJOR < 13
+DECLARE_HANDLE(HSYNTHETICPOINTERDEVICE);
+#endif""",
+        "input.cpp MinGW HSYNTHETICPOINTERDEVICE guard",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("Usage: apply-patch.py <apollo-source-root>", file=sys.stderr)
@@ -376,6 +389,7 @@ def main() -> int:
         patch_windows_misc,
         patch_boost_cmake,
         patch_crypto_openssl4,
+        patch_windows_input_mingw,
     ]
     for step in steps:
         step(root)
