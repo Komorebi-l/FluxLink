@@ -666,12 +666,6 @@ def patch_fluxlink_b1_stream(root: Path) -> None:
       if (!session->control.peer) {
         return;
       }
-      #pragma pack(push, 1)
-      struct control_flux_hello_t {
-        control_header_v2 header;
-        flux_hello_t body;
-      };
-      #pragma pack(pop)
       control_flux_hello_t reply = {};
       reply.header.type = FLUX_PTYPE_HELLO;
       reply.header.payloadLength = sizeof(flux_hello_t);
@@ -799,6 +793,43 @@ def patch_fluxlink_b2_stream(root: Path) -> None:
     s_path = root / "src/stream.cpp"
     replace_exact(
         s_path,
+        "  void controlBroadcastThread(control_server_t *server) {",
+        """#pragma pack(push, 1)
+  struct control_flux_hello_t {
+    control_header_v2 header;
+    flux_hello_t body;
+  };
+#pragma pack(pop)
+
+  static void send_flux_cursor_msgs(control_server_t *server, session_t *session) {
+    fluxlink::CursorOutboundMsg cursor_msg;
+    while (session->control.peer && fluxlink::CursorSync::instance().pop_outbound(cursor_msg)) {
+      const size_t plain_len = sizeof(control_header_v2) + cursor_msg.body.size();
+      if (plain_len > 18000u) {
+        continue;
+      }
+      std::vector<std::uint8_t> plain(plain_len);
+      control_header_v2 chdr {};
+      chdr.type = cursor_msg.ptype;
+      chdr.payloadLength = static_cast<std::uint16_t>(cursor_msg.body.size());
+      std::memcpy(plain.data(), &chdr, sizeof(chdr));
+      if (!cursor_msg.body.empty()) {
+        std::memcpy(plain.data() + sizeof(chdr), cursor_msg.body.data(), cursor_msg.body.size());
+      }
+      auto encrypted_cursor = std::make_unique<std::array<std::uint8_t, 20480>>();
+      std::string_view plain_view {reinterpret_cast<const char *>(plain.data()), plain.size()};
+      auto wire = encode_control(session, plain_view, *encrypted_cursor);
+      if (!wire.empty()) {
+        server->send_channel(wire, session->control.peer, FLUX_CH_CURSOR, ENET_PACKET_FLAG_RELIABLE);
+      }
+    }
+  }
+
+  void controlBroadcastThread(control_server_t *server) {""",
+        "stream.cpp define control_flux_hello_t and send_flux_cursor_msgs at namespace scope",
+    )
+    replace_exact(
+        s_path,
         """            session->controlEnd.raise(true);
             continue;
           }""",
@@ -824,35 +855,25 @@ def patch_fluxlink_b2_stream(root: Path) -> None:
               send_hdr_mode(session, std::move(hdr_info));
             }
 
-            fluxlink::CursorOutboundMsg cursor_msg;
-            while (session->control.peer && fluxlink::CursorSync::instance().pop_outbound(cursor_msg)) {
-              const size_t plain_len = sizeof(control_header_v2) + cursor_msg.body.size();
-              if (plain_len > 18000u) {
-                continue;
-              }
-              std::vector<std::uint8_t> plain(plain_len);
-              control_header_v2 chdr {};
-              chdr.type = cursor_msg.ptype;
-              chdr.payloadLength = static_cast<std::uint16_t>(cursor_msg.body.size());
-              std::memcpy(plain.data(), &chdr, sizeof(chdr));
-              if (!cursor_msg.body.empty()) {
-                std::memcpy(plain.data() + sizeof(chdr), cursor_msg.body.data(), cursor_msg.body.size());
-              }
-              auto encrypted_cursor = std::make_unique<std::array<std::uint8_t, 20480>>();
-              std::string_view plain_view {reinterpret_cast<const char *>(plain.data()), plain.size()};
-              auto wire = encode_control(session, plain_view, *encrypted_cursor);
-              if (!wire.empty()) {
-                server->send_channel(wire, session->control.peer, FLUX_CH_CURSOR, ENET_PACKET_FLAG_RELIABLE);
-              }
-            }
+            send_flux_cursor_msgs(server, session);
           }""",
-        "stream.cpp drain local cursor queue onto FLUX_CH_CURSOR",
+        "stream.cpp drain local cursor queue onto FLUX_CH_CURSOR via helper",
     )
     replace_exact(
         s_path,
         "      server->iterate(150ms);",
         "      server->iterate(fluxlink::CursorSync::instance().is_local_cursor_active() ? 8ms : 150ms);",
         "stream.cpp reduce control loop wait when local cursor active",
+    )
+    replace_exact(
+        root / "cmake/compile_definitions/windows.cmake",
+        """        userenv
+        ws2_32""",
+        """        gdi32
+        user32
+        userenv
+        ws2_32""",
+        "windows.cmake link gdi32 and user32 for fluxlink_cursor.cpp",
     )
 
 
