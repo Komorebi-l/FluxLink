@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -17,8 +18,14 @@
 #include "fluxlink_proto.h"
 
 #ifdef _WIN32
-#include <dxgi1_2.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <dxgi1_2.h>
 #endif
 
 namespace fluxlink {

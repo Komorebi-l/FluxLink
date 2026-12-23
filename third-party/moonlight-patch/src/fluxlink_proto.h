@@ -106,20 +106,17 @@ typedef struct flux_cursor_mode_s {
 #pragma pack(pop)
 
 #ifdef __cplusplus
-static_assert(sizeof(flux_hello_t) == 8, "flux_hello_t must be 8 bytes");
-static_assert(sizeof(flux_net_feedback_t) == 32, "flux_net_feedback_t must be 32 bytes");
-static_assert(sizeof(flux_cursor_shape_hdr_t) == 24, "flux_cursor_shape_hdr_t must be 24 bytes");
-static_assert(sizeof(flux_cursor_set_t) == 12, "flux_cursor_set_t must be 12 bytes");
-static_assert(sizeof(flux_cursor_warp_t) == 8, "flux_cursor_warp_t must be 8 bytes");
-static_assert(sizeof(flux_cursor_mode_t) == 4, "flux_cursor_mode_t must be 4 bytes");
+#define FLUX_STATIC_ASSERT(name, cond) static_assert((cond), #name)
 #else
-_Static_assert(sizeof(flux_hello_t) == 8, "flux_hello_t must be 8 bytes");
-_Static_assert(sizeof(flux_net_feedback_t) == 32, "flux_net_feedback_t must be 32 bytes");
-_Static_assert(sizeof(flux_cursor_shape_hdr_t) == 24, "flux_cursor_shape_hdr_t must be 24 bytes");
-_Static_assert(sizeof(flux_cursor_set_t) == 12, "flux_cursor_set_t must be 12 bytes");
-_Static_assert(sizeof(flux_cursor_warp_t) == 8, "flux_cursor_warp_t must be 8 bytes");
-_Static_assert(sizeof(flux_cursor_mode_t) == 4, "flux_cursor_mode_t must be 4 bytes");
+#define FLUX_STATIC_ASSERT(name, cond) typedef char flux_static_assert_##name[(cond) ? 1 : -1]
 #endif
+
+FLUX_STATIC_ASSERT(flux_hello_size, sizeof(flux_hello_t) == 8);
+FLUX_STATIC_ASSERT(flux_net_feedback_size, sizeof(flux_net_feedback_t) == 32);
+FLUX_STATIC_ASSERT(flux_cursor_shape_hdr_size, sizeof(flux_cursor_shape_hdr_t) == 24);
+FLUX_STATIC_ASSERT(flux_cursor_set_size, sizeof(flux_cursor_set_t) == 12);
+FLUX_STATIC_ASSERT(flux_cursor_warp_size, sizeof(flux_cursor_warp_t) == 8);
+FLUX_STATIC_ASSERT(flux_cursor_mode_size, sizeof(flux_cursor_mode_t) == 4);
 
 /**
  * @brief Zero-dependency RGBA32 pixel run-length encoder.

@@ -5,6 +5,8 @@
  */
 #pragma once
 
+#include <QtGlobal>
+
 #include "SDL_compat.h"
 
 #include <atomic>

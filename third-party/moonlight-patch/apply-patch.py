@@ -641,9 +641,13 @@ int LiSendFluxCursorMode(bool localCursorEnabled);
 static bool fluxProtoV2Confirmed = false;
 static bool fluxProtoMismatchLogged = false;
 static uint32_t fluxHelloSentUs = 0;
-static FLUX_CURSOR_CALLBACKS fluxCursorCallbacks = { 0 };
-
-void LiSetFluxCursorCallbacks(const FLUX_CURSOR_CALLBACKS* callbacks) {
+static FLUX_CURSOR_CALLBACKS fluxCursorCallbacks = { 0 };""",
+        "ControlStream.c declare FluxLink state variables",
+    )
+    replace_exact(
+        ctl_c,
+        "static bool sendMessageAndDiscardReply(",
+        """void LiSetFluxCursorCallbacks(const FLUX_CURSOR_CALLBACKS* callbacks) {
     if (callbacks != NULL) {
         fluxCursorCallbacks = *callbacks;
     } else {
@@ -666,8 +670,10 @@ int LiSendFluxCursorMode(bool localCursorEnabled) {
         ENET_PACKET_FLAG_RELIABLE,
         false
     ) ? 0 : -1;
-}""",
-        "ControlStream.c implement FluxLink cursor API",
+}
+
+static bool sendMessageAndDiscardReply(""",
+        "ControlStream.c implement FluxLink cursor API after sendMessageEnet",
     )
 
 

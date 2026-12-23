@@ -12,9 +12,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #ifdef Q_OS_WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <SDL_syswm.h>
 #include <Windows.h>
 #endif
@@ -23,6 +30,14 @@ namespace {
 
 constexpr size_t kMaxPendingEvents = 64;
 constexpr Uint64 kWarpEchoWindowMs = 25;
+
+Uint64 fluxCursorTicksMs() {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    return SDL_GetTicks64();
+#else
+    return static_cast<Uint64>(SDL_GetTicks());
+#endif
+}
 
 #ifdef Q_OS_WIN32
 static const wchar_t* kCursorOrigProcProp = L"FluxLinkCursorOrigProc";
@@ -320,7 +335,7 @@ float FluxLinkCursorClient::computeCursorScale() const {
     StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
     const float sx = static_cast<float>(dst.w) / static_cast<float>(m_StreamWidth);
     const float sy = static_cast<float>(dst.h) / static_cast<float>(m_StreamHeight);
-    const float scale = std::min(sx, sy);
+    const float scale = (std::min)(sx, sy);
     return std::clamp(scale, 0.25f, 4.0f);
 }
 
@@ -531,7 +546,7 @@ void FluxLinkCursorClient::processPendingEvents() {
                     m_HasWarpGuard = true;
                     m_WarpGuardX = wx;
                     m_WarpGuardY = wy;
-                    m_WarpGuardUntilMs = SDL_GetTicks64() + kWarpEchoWindowMs;
+                    m_WarpGuardUntilMs = fluxCursorTicksMs() + kWarpEchoWindowMs;
                     SDL_WarpMouseInWindow(m_Window, wx, wy);
                 }
             }
@@ -575,7 +590,7 @@ bool FluxLinkCursorClient::consumeWarpEcho(int windowX, int windowY) {
     if (!m_HasWarpGuard) {
         return false;
     }
-    const Uint64 now = SDL_GetTicks64();
+    const Uint64 now = fluxCursorTicksMs();
     if (now > m_WarpGuardUntilMs) {
         m_HasWarpGuard = false;
         return false;
