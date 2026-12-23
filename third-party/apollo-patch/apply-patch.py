@@ -421,6 +421,7 @@ def patch_fluxlink_b1_nvenc(root: Path) -> None:
     uint32_t active_framerate = 60;
     uint32_t active_bitrate_kbps = 0;
     bool has_active_config = false;
+    bool supports_custom_vbv_buf_size = false;
 
     struct {
       uint64_t last_encoded_frame_index = 0;""",
@@ -438,12 +439,25 @@ def patch_fluxlink_b1_nvenc(root: Path) -> None:
     active_init_params.encodeConfig = &active_enc_config;
     active_framerate = client_config.framerate;
     active_bitrate_kbps = client_config.bitrate;
+    supports_custom_vbv_buf_size = get_encoder_cap(NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE) != 0;
     has_active_config = true;
 
     encoder_state = {};
     fail_guard.disable();
     return true;""",
         "nvenc_base.cpp save active encoder config",
+    )
+    replace_exact(
+        cpp_path,
+        """    encoder_state = {};
+    encoder_params = {};
+  }""",
+        """    has_active_config = false;
+    supports_custom_vbv_buf_size = false;
+    encoder_state = {};
+    encoder_params = {};
+  }""",
+        "nvenc_base.cpp reset active config flags on destroy",
     )
     replace_exact(
         cpp_path,
@@ -457,7 +471,7 @@ def patch_fluxlink_b1_nvenc(root: Path) -> None:
     const uint32_t bps = bitrate_kbps * 1000u;
     next_cfg.rcParams.averageBitRate = bps;
     next_cfg.rcParams.maxBitRate = bps;
-    if (get_encoder_cap(NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE) && active_framerate > 0) {
+    if (supports_custom_vbv_buf_size && active_framerate > 0) {
       uint32_t vbv = bps / active_framerate;
       if (vbv_increase_pct > 0) {
         vbv += (vbv * vbv_increase_pct) / 100u;
@@ -735,7 +749,7 @@ def patch_fluxlink_b1_stream(root: Path) -> None:
             shards.size(),
             shards.blocksize,
             fluxlink::AbrController::instance().target_total_kbps(),
-            static_cast<uint32_t>(std::max<int>(session->config.framerate, 15))
+            static_cast<uint32_t>(std::max<int>(session->config.monitor.framerate, 15))
           );
           if (flux_pacer.enabled) {
             send_batch_size = std::min<size_t>(send_batch_size, flux_pacer.batch_size);
