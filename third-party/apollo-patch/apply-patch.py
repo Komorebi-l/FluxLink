@@ -586,6 +586,24 @@ def patch_fluxlink_b1_video(root: Path) -> None:
         "video.cpp apply ABR bitrate/VBV hot reconfiguration",
     )
 
+    rtsp_path = root / "src/rtsp.cpp"
+    replace_exact(
+        rtsp_path,
+        '#include "stream.h"',
+        '#include "fluxlink_abr.h"\n#include "stream.h"',
+        "rtsp.cpp include fluxlink_abr.h",
+    )
+    replace_exact(
+        rtsp_path,
+        """      if (config::stream.fec_percentage <= 80) {
+        configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
+      }""",
+        """      if (fluxlink::AbrController::instance().disabled() && config::stream.fec_percentage <= 80) {
+        configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
+      }""",
+        "rtsp.cpp skip duplicate static FEC deduction when FluxLink ABR is enabled",
+    )
+
 
 def patch_fluxlink_b1_stream(root: Path) -> None:
     s_path = root / "src/stream.cpp"

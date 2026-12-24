@@ -12,6 +12,11 @@
 
 namespace fluxlink {
 
+  namespace {
+    constexpr uint32_t kBaseVbvIncreasePct = 30u;
+    constexpr uint32_t kStillRefineVbvIncreasePct = 55u;
+  }
+
   AbrController &AbrController::instance() {
     static AbrController inst;
     return inst;
@@ -49,18 +54,21 @@ namespace fluxlink {
     recompute_video_bitrate_locked();
 
     last_applied_kbps_ = ceiling_kbps_;
-    last_applied_vbv_pct_ = 0u;
+    last_applied_vbv_pct_ = kBaseVbvIncreasePct;
     pending_reconfig_ = (target_video_kbps_ + 250u < ceiling_kbps_);
-    pending_vbv_pct_ = 0u;
+    pending_vbv_pct_ = kBaseVbvIncreasePct;
 
     has_seq_ = false;
     last_seq_ = 0;
     clean_ticks_ = 0;
     high_rate_ticks_ = 0;
+    queue_rise_streak_ = 0;
     last_rtt_ms_ = 0;
+    first_fb_logged_ = false;
     last_cut_time_ = {};
     last_idr_time_ = {};
     last_encode_time_ = {};
+    last_log_time_ = {};
     last_motion_time_ = now;
     still_refine_pending_ = false;
     still_refine_applied_ = false;
@@ -100,23 +108,33 @@ namespace fluxlink {
     last_rtt_ms_ = fb.rtt_ms;
 
     const auto now = std::chrono::steady_clock::now();
-    const bool queue_rising = (fb.active_sample_cnt >= 3u && fb.delay_grad_ms >= 8);
-    const bool congestion = queue_rising
-                            || fb.unrecovered_frames > 0
-                            || (fb.raw_loss_permille >= 15u && fb.delay_grad_ms > 2);
-    const bool random_loss = !congestion && fb.raw_loss_permille >= 5u;
+    // Jitter-adaptive sustained queue-growth detection so scrolling bursts or
+    // normal WAN variance (e.g. 78ms UDP) do not trigger false 28% rate cuts.
+    const int32_t grad_thresh = std::clamp<int32_t>(static_cast<int32_t>(fb.rtt_var_ms) + 10, 12, 25);
+    const bool sample_queue_up = (fb.active_sample_cnt >= 4u && fb.delay_grad_ms >= grad_thresh);
+    if (sample_queue_up) {
+      queue_rise_streak_++;
+    } else {
+      queue_rise_streak_ = 0;
+    }
+    const bool sustained_queue_rising = (queue_rise_streak_ >= 3u);
+    const bool severe_congestion = fb.unrecovered_frames > 0
+                                   || (fb.raw_loss_permille >= 15u && fb.delay_grad_ms > 4);
+    const bool mild_congestion = !severe_congestion && sustained_queue_rising;
+    const bool random_loss = !severe_congestion && !mild_congestion && fb.raw_loss_permille >= 5u;
     const bool lan_clean = fb.rtt_ms < 15u && fb.raw_loss_permille == 0u && fb.unrecovered_frames == 0u;
-    const bool clean_link = fb.raw_loss_permille < 2u && fb.unrecovered_frames == 0u && !queue_rising;
+    const bool clean_link = fb.raw_loss_permille < 2u && fb.unrecovered_frames == 0u && !sample_queue_up;
 
     const uint32_t prev_video = target_video_kbps_;
     const uint32_t prev_fec = target_fec_pct_;
 
-    if (congestion) {
+    if (severe_congestion) {
       clean_ticks_ = 0;
       high_rate_ticks_ = 0;
+      queue_rise_streak_ = 0;
       if (last_cut_time_.time_since_epoch().count() == 0
           || now - last_cut_time_ >= std::chrono::milliseconds(250)) {
-        target_total_kbps_ = std::max<uint32_t>(1500u, (target_total_kbps_ * 72u) / 100u);
+        target_total_kbps_ = std::max<uint32_t>(1500u, (target_total_kbps_ * 75u) / 100u);
         last_cut_time_ = now;
       }
       // Moderate FEC on congestion so total wire rate truly drops instead of amplifying congestion.
@@ -125,6 +143,15 @@ namespace fluxlink {
       } else {
         target_fec_pct_ = 22u;
       }
+    } else if (mild_congestion) {
+      clean_ticks_ = 0;
+      high_rate_ticks_ = 0;
+      if (last_cut_time_.time_since_epoch().count() == 0
+          || now - last_cut_time_ >= std::chrono::milliseconds(400)) {
+        target_total_kbps_ = std::max<uint32_t>(1500u, (target_total_kbps_ * 88u) / 100u);
+        last_cut_time_ = now;
+      }
+      target_fec_pct_ = std::clamp<uint32_t>(target_fec_pct_, 10u, 18u);
     } else if (random_loss) {
       clean_ticks_ = 0;
       high_rate_ticks_ = 0;
@@ -143,13 +170,13 @@ namespace fluxlink {
     } else if (clean_link) {
       clean_ticks_++;
       target_fec_pct_ = (target_fec_pct_ > 10u) ? std::max<uint32_t>(10u, target_fec_pct_ - 5u) : 8u;
-      if (clean_ticks_ >= 10u && target_total_kbps_ < ceiling_kbps_) {
-        const uint32_t bump = std::max<uint32_t>(1000u, (target_total_kbps_ * 8u) / 100u);
+      if (clean_ticks_ >= 6u && target_total_kbps_ < ceiling_kbps_) {
+        const uint32_t bump = std::max<uint32_t>(1000u, (target_total_kbps_ * 12u) / 100u);
         target_total_kbps_ = std::min<uint32_t>(ceiling_kbps_, target_total_kbps_ + bump);
-        clean_ticks_ = 6u;  // Smooth ramp (~0.8s per step once steady)
+        clean_ticks_ = 3u;
       }
     } else {
-      // Mild jitter (2-4‰ loss, no queue growth)
+      // Mild jitter (2-4‰ loss, no sustained queue growth)
       clean_ticks_ = 0;
       target_fec_pct_ = std::clamp<uint32_t>(target_fec_pct_, 12u, 20u);
     }
@@ -175,11 +202,30 @@ namespace fluxlink {
                             : (last_applied_kbps_ - target_video_kbps_);
     if (diff >= 250u || (last_applied_kbps_ > 0 && diff * 20u >= last_applied_kbps_)) {
       pending_reconfig_ = true;
-      pending_vbv_pct_ = 0u;
+      pending_vbv_pct_ = kBaseVbvIncreasePct;
     }
 
-    if (prev_video != target_video_kbps_ || prev_fec != target_fec_pct_) {
+    const bool log_first = !first_fb_logged_;
+    const bool changed = (prev_video != target_video_kbps_ || prev_fec != target_fec_pct_);
+    const bool log_interval_ok = (last_log_time_.time_since_epoch().count() == 0
+                                  || now - last_log_time_ >= std::chrono::milliseconds(1000));
+    if (log_first || (changed && log_interval_ok)) {
+      first_fb_logged_ = true;
+      last_log_time_ = now;
+      BOOST_LOG(info) << "FluxLink ABR: rtt=" << fb.rtt_ms
+                      << "ms var=" << fb.rtt_var_ms
+                      << "ms grad=" << fb.delay_grad_ms
+                      << "ms loss=" << fb.raw_loss_permille
+                      << "pm unrec=" << fb.unrecovered_frames
+                      << " recv=" << fb.recv_kbps
+                      << "kbps total=" << target_total_kbps_
+                      << "kbps video=" << target_video_kbps_
+                      << "kbps fec=" << target_fec_pct_
+                      << "% fps=" << target_fps_
+                      << " streak=" << queue_rise_streak_;
+    } else if (changed) {
       BOOST_LOG(debug) << "FluxLink ABR: rtt=" << fb.rtt_ms
+                       << "ms var=" << fb.rtt_var_ms
                        << "ms grad=" << fb.delay_grad_ms
                        << "ms loss=" << fb.raw_loss_permille
                        << "pm unrec=" << fb.unrecovered_frames
@@ -273,16 +319,16 @@ namespace fluxlink {
     if (still_refine_pending_) {
       still_refine_pending_ = false;
       out_bitrate_kbps = target_video_kbps_;
-      out_vbv_increase_pct = 25u;  // Brief VBV relaxation to snap text edges crisp
-      last_applied_vbv_pct_ = 25u;
+      out_vbv_increase_pct = kStillRefineVbvIncreasePct;  // Brief VBV relaxation to snap text edges crisp
+      last_applied_vbv_pct_ = kStillRefineVbvIncreasePct;
       return true;
     }
     if (still_refine_frames_left_ > 0) {
       still_refine_frames_left_--;
-      if (still_refine_frames_left_ == 0 && last_applied_vbv_pct_ != 0u) {
+      if (still_refine_frames_left_ == 0 && last_applied_vbv_pct_ != kBaseVbvIncreasePct) {
         out_bitrate_kbps = target_video_kbps_;
-        out_vbv_increase_pct = 0u;
-        last_applied_vbv_pct_ = 0u;
+        out_vbv_increase_pct = kBaseVbvIncreasePct;
+        last_applied_vbv_pct_ = kBaseVbvIncreasePct;
         return true;
       }
     }

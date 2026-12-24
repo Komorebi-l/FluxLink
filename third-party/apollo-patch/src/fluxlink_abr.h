@@ -93,12 +93,15 @@ namespace fluxlink {
     bool has_seq_ = false;
     uint32_t clean_ticks_ = 0;
     uint32_t high_rate_ticks_ = 0;
+    uint32_t queue_rise_streak_ = 0;
     uint32_t last_rtt_ms_ = 0;
+    bool first_fb_logged_ = false;
 
     std::chrono::steady_clock::time_point last_cut_time_{};
     std::chrono::steady_clock::time_point last_idr_time_{};
     std::chrono::steady_clock::time_point last_encode_time_{};
     std::chrono::steady_clock::time_point last_motion_time_{};
+    std::chrono::steady_clock::time_point last_log_time_{};
 
     bool still_refine_pending_ = false;
     bool still_refine_applied_ = false;

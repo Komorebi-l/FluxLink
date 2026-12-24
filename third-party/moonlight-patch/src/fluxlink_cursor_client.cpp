@@ -161,6 +161,7 @@ void FluxLinkCursorClient::attachWindow(SDL_Window* window, int streamWidth, int
     cbs.onCursorSet = &FluxLinkCursorClient::onCursorSetCb;
     cbs.onCursorWarp = &FluxLinkCursorClient::onCursorWarpCb;
     LiSetFluxCursorCallbacks(&cbs);
+    processPendingEvents();
 
     installWin32Subclass();
 }
@@ -470,6 +471,7 @@ void FluxLinkCursorClient::processPendingEvents() {
             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                         "FluxLink local cursor capability from host: %d",
                         m_HostSupportsLocalCursor ? 1 : 0);
+            syncMode(m_AbsoluteMode, m_CaptureActive, m_RelativeActive, m_InVideoRegion);
             break;
 
         case PendingKind::Shape: {

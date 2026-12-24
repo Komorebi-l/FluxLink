@@ -452,6 +452,7 @@ def patch_fluxlink_b1_control_stream(root: Path) -> None:
                     flux_hello_t hello;
                     memcpy(&hello, ((const char*)ctlHdr) + sizeof(*ctlHdr), sizeof(hello));
                     if (hello.magic == FLUX_PROTO_MAGIC && hello.proto_ver == FLUX_PROTO_V2) {
+                        fluxHostCaps = hello.caps;
                         fluxProtoV2Confirmed = true;
                         Limelog("FLUXLINK_PROTO_V2_OK (caps=0x%08x)\\n", hello.caps);
                         if (fluxCursorCallbacks.onProtoReady != NULL) {
@@ -576,6 +577,7 @@ def patch_fluxlink_b1_control_stream(root: Path) -> None:
         const char* fluxDisableCursor = getenv("FLUXLINK_DISABLE_LOCAL_CURSOR");
         flux_hello_t hello;
         flux_telemetry_reset();
+        fluxHostCaps = 0;
         fluxProtoV2Confirmed = false;
         fluxProtoMismatchLogged = false;
         fluxHelloSentUs = flux_now_us32();
@@ -639,6 +641,7 @@ int LiSendFluxCursorMode(bool localCursorEnabled);
         "static bool encryptedControlStream;",
         """static bool encryptedControlStream;
 static bool fluxProtoV2Confirmed = false;
+static uint32_t fluxHostCaps = 0;
 static bool fluxProtoMismatchLogged = false;
 static uint32_t fluxHelloSentUs = 0;
 static FLUX_CURSOR_CALLBACKS fluxCursorCallbacks = { 0 };""",
@@ -648,10 +651,19 @@ static FLUX_CURSOR_CALLBACKS fluxCursorCallbacks = { 0 };""",
         ctl_c,
         "static bool sendMessageAndDiscardReply(",
         """void LiSetFluxCursorCallbacks(const FLUX_CURSOR_CALLBACKS* callbacks) {
+    bool replayReady = false;
+    uint32_t replayCaps = 0;
     if (callbacks != NULL) {
         fluxCursorCallbacks = *callbacks;
+        if (fluxProtoV2Confirmed && callbacks->onProtoReady != NULL) {
+            replayReady = true;
+            replayCaps = fluxHostCaps;
+        }
     } else {
         memset(&fluxCursorCallbacks, 0, sizeof(fluxCursorCallbacks));
+    }
+    if (replayReady) {
+        callbacks->onProtoReady(replayCaps);
     }
 }
 
@@ -924,7 +936,8 @@ void SdlInputHandler::syncFluxCursorMode() {
         session_cpp,
         """    m_InputHandler->setWindow(m_Window);""",
         """    m_InputHandler->setWindow(m_Window);
-    FluxLinkCursorClient::instance().attachWindow(m_Window, m_StreamConfig.width, m_StreamConfig.height);""",
+    FluxLinkCursorClient::instance().attachWindow(m_Window, m_StreamConfig.width, m_StreamConfig.height);
+    m_InputHandler->syncFluxCursorMode();""",
         "session.cpp attach FluxLinkCursorClient to window",
     )
     replace_exact(
