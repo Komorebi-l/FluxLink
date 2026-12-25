@@ -3,6 +3,7 @@
  * @brief Client-side local hardware cursor renderer (0ms latency).
  */
 #include "fluxlink_cursor_client.h"
+#include "fluxlink_zoom_client.h"
 
 #include <Limelight.h>
 #include <fluxlink_proto.h>
@@ -48,6 +49,14 @@ static LRESULT CALLBACK FluxLinkCursorWndProc(HWND hwnd, UINT msg, WPARAM wParam
         if (FluxLinkCursorClient::instance().handleWin32SetCursor()) {
             return TRUE;
         }
+    }
+    if (msg == FLUXLINK_WM_SET_ZOOM) {
+        FluxLinkZoomClient::instance().setTargetPercent(
+            static_cast<int>(wParam),
+            lParam != 0,
+            false
+        );
+        return 0;
     }
     if (origProc) {
         return CallWindowProcW(origProc, hwnd, msg, wParam, lParam);
@@ -340,7 +349,7 @@ float FluxLinkCursorClient::computeCursorScale() const {
     StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
     const float sx = static_cast<float>(dst.w) / static_cast<float>(m_StreamWidth);
     const float sy = static_cast<float>(dst.h) / static_cast<float>(m_StreamHeight);
-    const float scale = (std::min)(sx, sy);
+    const float scale = (std::min)(sx, sy) * FluxLinkZoomClient::instance().getZoom();
     return std::clamp(scale, 0.25f, 4.0f);
 }
 
@@ -550,8 +559,16 @@ void FluxLinkCursorClient::processPendingEvents() {
                 SDL_Rect dst = {0, 0, winW, winH};
                 StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
                 if (dst.w > 1 && dst.h > 1) {
-                    const int wx = dst.x + static_cast<int>(std::lround((ev.normX / 65535.0) * (dst.w - 1)));
-                    const int wy = dst.y + static_cast<int>(std::lround((ev.normY / 65535.0) * (dst.h - 1)));
+                    double lx = ev.normX / 65535.0;
+                    double ly = ev.normY / 65535.0;
+                    FluxLinkZoomClient::instance().mapRemoteNormToLocal(
+                        ev.normX / 65535.0,
+                        ev.normY / 65535.0,
+                        lx,
+                        ly
+                    );
+                    const int wx = dst.x + static_cast<int>(std::lround(lx * (dst.w - 1)));
+                    const int wy = dst.y + static_cast<int>(std::lround(ly * (dst.h - 1)));
                     m_HasWarpGuard = true;
                     m_WarpGuardX = wx;
                     m_WarpGuardY = wy;

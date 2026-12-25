@@ -324,6 +324,7 @@ def patch_session_cpp(root: Path) -> None:
         SDL_VERSION(&wmInfo.version);
         if (SDL_GetWindowWMInfo(m_Window, &wmInfo) && wmInfo.subsystem == SDL_SYSWM_WINDOWS) {
             SetPropW(wmInfo.info.win.window, L"FluxLinkStreamWindow", (HANDLE)1);
+            SetPropW(wmInfo.info.win.window, L"FluxLinkZoomCap", (HANDLE)1);
             LiSetFluxWindowHandle(wmInfo.info.win.window);
         }
     }
@@ -1025,6 +1026,605 @@ void SdlInputHandler::syncFluxCursorMode() {
     )
 
 
+def patch_fluxlink_zoom(root: Path) -> None:
+    src_dir = SCRIPT_DIR / "src"
+    dst_dir = root / "app/streaming/input"
+    for name in [
+        "fluxlink_zoom_client.h",
+        "fluxlink_zoom_client.cpp",
+    ]:
+        shutil.copy2(src_dir / name, dst_dir / name)
+
+    app_pro = root / "app/app.pro"
+    replace_exact(
+        app_pro,
+        "    streaming/input/fluxlink_cursor_client.cpp \\",
+        "    streaming/input/fluxlink_cursor_client.cpp \\\n    streaming/input/fluxlink_zoom_client.cpp \\",
+        "app.pro add fluxlink_zoom_client.cpp",
+    )
+    replace_exact(
+        app_pro,
+        "    streaming/input/fluxlink_cursor_client.h \\",
+        "    streaming/input/fluxlink_cursor_client.h \\\n    streaming/input/fluxlink_zoom_client.h \\",
+        "app.pro add fluxlink_zoom_client.h",
+    )
+
+    # 1. session.cpp: include, reset on attach/detach, 8ms wait while zoomed, handle SDL_CODE_FLUXLINK_ZOOM
+    session_cpp = root / "app/streaming/session.cpp"
+    replace_exact(
+        session_cpp,
+        '#include "input/fluxlink_cursor_client.h"',
+        '#include "input/fluxlink_cursor_client.h"\n#include "input/fluxlink_zoom_client.h"',
+        "session.cpp include fluxlink_zoom_client.h",
+    )
+    replace_exact(
+        session_cpp,
+        """    FluxLinkCursorClient::instance().attachWindow(m_Window, m_StreamConfig.width, m_StreamConfig.height);
+    m_InputHandler->syncFluxCursorMode();""",
+        """    FluxLinkZoomClient::instance().reset(true);
+    FluxLinkCursorClient::instance().attachWindow(m_Window, m_StreamConfig.width, m_StreamConfig.height);
+    m_InputHandler->syncFluxCursorMode();""",
+        "session.cpp reset zoom on attach",
+    )
+    replace_exact(
+        session_cpp,
+        """        if (!SDL_WaitEventTimeout(&event, m_InputHandler->hasPendingAbsoluteMouse() ? 4 : 1000)) {
+            m_InputHandler->flushPendingAbsoluteMouseIfDue();
+            presence.runCallbacks();
+            continue;
+        }
+        m_InputHandler->flushPendingAbsoluteMouseIfDue();""",
+        """        int fluxWaitMs = 1000;
+        if (m_InputHandler->hasPendingAbsoluteMouse()) {
+            fluxWaitMs = 4;
+        } else if (FluxLinkZoomClient::instance().isZoomed() || FluxLinkZoomClient::instance().hasActiveWork()) {
+            fluxWaitMs = 8;
+        }
+        if (!SDL_WaitEventTimeout(&event, fluxWaitMs)) {
+            m_InputHandler->flushPendingAbsoluteMouseIfDue();
+            m_InputHandler->refreshZoomPointerIfNeeded();
+            presence.runCallbacks();
+            continue;
+        }
+        m_InputHandler->flushPendingAbsoluteMouseIfDue();
+        m_InputHandler->refreshZoomPointerIfNeeded();""",
+        "session.cpp 8ms wait and zoom pointer refresh",
+    )
+    replace_exact(
+        session_cpp,
+        """            case SDL_CODE_FLUXLINK_CURSOR:
+                FluxLinkCursorClient::instance().processPendingEvents();
+                m_InputHandler->syncFluxCursorMode();
+                break;""",
+        """            case SDL_CODE_FLUXLINK_CURSOR:
+                FluxLinkCursorClient::instance().processPendingEvents();
+                m_InputHandler->syncFluxCursorMode();
+                break;
+            case SDL_CODE_FLUXLINK_ZOOM:
+                FluxLinkCursorClient::instance().onWindowGeometryChanged();
+                m_InputHandler->refreshZoomPointerIfNeeded();
+                break;""",
+        "session.cpp handle SDL_CODE_FLUXLINK_ZOOM",
+    )
+    replace_exact(
+        session_cpp,
+        """    // Restore default cursor and detach Win32 WM_SETCURSOR subclass before cleanup.
+    FluxLinkCursorClient::instance().detachWindow();""",
+        """    // Reset viewport zoom and detach Win32 WM_SETCURSOR subclass before cleanup.
+    FluxLinkZoomClient::instance().reset(true);
+    FluxLinkCursorClient::instance().detachWindow();""",
+        "session.cpp reset zoom on cleanup",
+    )
+
+    # 2. d3d11va.h / d3d11va.cpp: dynamic VB + UV crop driven by FluxLinkZoomClient
+    d3d_h = root / "app/streaming/video/ffmpeg-renderers/d3d11va.h"
+    replace_exact(
+        d3d_h,
+        "    AVColorTransferCharacteristic m_LastColorTrc;",
+        "    AVColorTransferCharacteristic m_LastColorTrc;\n    uint64_t m_LastZoomRevision;",
+        "d3d11va.h add m_LastZoomRevision",
+    )
+
+    d3d_cpp = root / "app/streaming/video/ffmpeg-renderers/d3d11va.cpp"
+    replace_exact(
+        d3d_cpp,
+        '#include "streaming/session.h"',
+        '#include "streaming/session.h"\n#include "streaming/input/fluxlink_zoom_client.h"',
+        "d3d11va.cpp include fluxlink_zoom_client.h",
+    )
+    replace_exact(
+        d3d_cpp,
+        "      m_LastColorTrc(AVCOL_TRC_UNSPECIFIED),",
+        "      m_LastColorTrc(AVCOL_TRC_UNSPECIFIED),\n      m_LastZoomRevision(0),",
+        "d3d11va.cpp init m_LastZoomRevision",
+    )
+    replace_exact(
+        d3d_cpp,
+        """void D3D11VARenderer::bindVideoVertexBuffer(bool frameChanged, AVFrame* frame)
+{
+    if (frameChanged || !m_VideoVertexBuffer) {
+        // Scale video to the window size while preserving aspect ratio
+        SDL_Rect src, dst;
+        src.x = src.y = 0;
+        src.w = frame->width;
+        src.h = frame->height;
+        dst.x = dst.y = 0;
+        dst.w = m_DisplayWidth;
+        dst.h = m_DisplayHeight;
+        StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+
+        // Convert screen space to normalized device coordinates
+        SDL_FRect renderRect;
+        StreamUtils::screenSpaceToNormalizedDeviceCoords(&dst, &renderRect, m_DisplayWidth, m_DisplayHeight);
+
+        // Don't sample from the alignment padding area
+        auto framesContext = (AVHWFramesContext*)frame->hw_frames_ctx->data;
+        float uMax = (float)frame->width / framesContext->width;
+        float vMax = (float)frame->height / framesContext->height;
+
+        VERTEX verts[] =
+        {
+            {renderRect.x, renderRect.y, 0, vMax},
+            {renderRect.x, renderRect.y+renderRect.h, 0, 0},
+            {renderRect.x+renderRect.w, renderRect.y, uMax, vMax},
+            {renderRect.x+renderRect.w, renderRect.y+renderRect.h, uMax, 0},
+        };
+
+        D3D11_BUFFER_DESC vbDesc = {};
+        vbDesc.ByteWidth = sizeof(verts);
+        vbDesc.Usage = D3D11_USAGE_IMMUTABLE;
+        vbDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        vbDesc.CPUAccessFlags = 0;
+        vbDesc.MiscFlags = 0;
+        vbDesc.StructureByteStride = sizeof(VERTEX);
+
+        D3D11_SUBRESOURCE_DATA vbData = {};
+        vbData.pSysMem = verts;
+
+        HRESULT hr = m_RenderDevice->CreateBuffer(&vbDesc, &vbData, &m_VideoVertexBuffer);
+        if (FAILED(hr)) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "ID3D11Device::CreateBuffer() failed: %x",
+                         hr);
+            return;
+        }
+    }""",
+        """void D3D11VARenderer::bindVideoVertexBuffer(bool frameChanged, AVFrame* frame)
+{
+    const uint64_t zoomRev = FluxLinkZoomClient::instance().revision();
+    if (frameChanged || !m_VideoVertexBuffer || zoomRev != m_LastZoomRevision) {
+        // Scale video to the window size while preserving aspect ratio
+        SDL_Rect src, dst;
+        src.x = src.y = 0;
+        src.w = frame->width;
+        src.h = frame->height;
+        dst.x = dst.y = 0;
+        dst.w = m_DisplayWidth;
+        dst.h = m_DisplayHeight;
+        StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+
+        // Convert screen space to normalized device coordinates
+        SDL_FRect renderRect;
+        StreamUtils::screenSpaceToNormalizedDeviceCoords(&dst, &renderRect, m_DisplayWidth, m_DisplayHeight);
+
+        // Don't sample from the alignment padding area
+        auto framesContext = (AVHWFramesContext*)frame->hw_frames_ctx->data;
+        float uMax = (float)frame->width / framesContext->width;
+        float vMax = (float)frame->height / framesContext->height;
+
+        float zu0 = 0.0f, zv0 = 0.0f, zu1 = 1.0f, zv1 = 1.0f;
+        FluxLinkZoomClient::instance().getUvRect(zu0, zv0, zu1, zv1);
+        float u0 = zu0 * uMax;
+        float u1 = zu1 * uMax;
+        float v0 = zv0 * vMax;
+        float v1 = zv1 * vMax;
+
+        VERTEX verts[] =
+        {
+            {renderRect.x, renderRect.y, u0, v1},
+            {renderRect.x, renderRect.y+renderRect.h, u0, v0},
+            {renderRect.x+renderRect.w, renderRect.y, u1, v1},
+            {renderRect.x+renderRect.w, renderRect.y+renderRect.h, u1, v0},
+        };
+
+        if (!m_VideoVertexBuffer) {
+            D3D11_BUFFER_DESC vbDesc = {};
+            vbDesc.ByteWidth = sizeof(verts);
+            vbDesc.Usage = D3D11_USAGE_DYNAMIC;
+            vbDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            vbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            vbDesc.MiscFlags = 0;
+            vbDesc.StructureByteStride = sizeof(VERTEX);
+
+            D3D11_SUBRESOURCE_DATA vbData = {};
+            vbData.pSysMem = verts;
+
+            HRESULT hr = m_RenderDevice->CreateBuffer(&vbDesc, &vbData, &m_VideoVertexBuffer);
+            if (FAILED(hr)) {
+                SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                             "ID3D11Device::CreateBuffer() failed: %x",
+                             hr);
+                return;
+            }
+        }
+        else {
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            HRESULT hr = m_RenderDeviceContext->Map(
+                m_VideoVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+            if (SUCCEEDED(hr)) {
+                memcpy(mapped.pData, verts, sizeof(verts));
+                m_RenderDeviceContext->Unmap(m_VideoVertexBuffer.Get(), 0);
+            }
+        }
+        m_LastZoomRevision = zoomRev;
+    }""",
+        "d3d11va.cpp dynamic vertex buffer with UV zoom crop",
+    )
+
+    # 3. sdlvid.cpp: crop source rect for SDL software/fallback renderer
+    sdlvid_cpp = root / "app/streaming/video/ffmpeg-renderers/sdlvid.cpp"
+    replace_exact(
+        sdlvid_cpp,
+        '#include "streaming/streamutils.h"',
+        '#include "streaming/streamutils.h"\n#include "streaming/input/fluxlink_zoom_client.h"',
+        "sdlvid.cpp include fluxlink_zoom_client.h",
+    )
+    replace_exact(
+        sdlvid_cpp,
+        """    // Draw the video content itself
+    SDL_RenderCopy(m_Renderer, m_Texture, nullptr, nullptr);""",
+        """    // Draw the video content itself (with optional client-side viewport zoom crop)
+    SDL_Rect fluxCropSrc;
+    FluxLinkZoomClient::instance().getSourceCropRect(frame->width, frame->height, fluxCropSrc);
+    SDL_RenderCopy(m_Renderer, m_Texture, &fluxCropSrc, nullptr);""",
+        "sdlvid.cpp crop source rect when zoomed",
+    )
+
+    # 4. pacer.cpp: register wake callback, 8ms wait while zoomed, redraw last frame when animating
+    pacer_cpp = root / "app/streaming/video/ffmpeg-renderers/pacer/pacer.cpp"
+    replace_exact(
+        pacer_cpp,
+        '#include "streaming/streamutils.h"',
+        '#include "streaming/streamutils.h"\n#include "streaming/input/fluxlink_zoom_client.h"',
+        "pacer.cpp include fluxlink_zoom_client.h",
+    )
+    replace_exact(
+        pacer_cpp,
+        """    if (!m_RenderQueue.isEmpty()) {""",
+        """    if (!m_RenderQueue.isEmpty()) {""",
+        "pacer.cpp sanity anchor",
+    ) if False else None
+    replace_exact(
+        pacer_cpp,
+        """    if (!m_RenderQueue.isEmpty()) {
+        AVFrame* frame = m_RenderQueue.dequeue();
+        m_FrameQueueLock.unlock();
+
+        renderFrame(frame);
+    }
+    else {
+        m_FrameQueueLock.unlock();
+    }""",
+        """    if (!m_RenderQueue.isEmpty()) {
+        AVFrame* frame = m_RenderQueue.dequeue();
+        m_FrameQueueLock.unlock();
+
+        renderFrame(frame);
+    }
+    else {
+        AVFrame* deferred = m_DeferredFreeFrame;
+        m_FrameQueueLock.unlock();
+        if (deferred != nullptr && FluxLinkZoomClient::instance().tickAndNeedsRedraw()) {
+            m_VsyncRenderer->renderFrame(deferred);
+        }
+    }""",
+        "pacer.cpp redraw deferred frame on main thread when zooming",
+    )
+    replace_exact(
+        pacer_cpp,
+        """    while (!me->m_Stopping) {
+        // Wait for the renderer to be ready for the next frame
+        me->m_VsyncRenderer->waitToRender();
+
+        // Acquire the frame queue lock to protect the queue and
+        // the not empty condition
+        me->m_FrameQueueLock.lock();
+
+        // Wait for a frame to be ready to render
+        while (!me->m_Stopping && me->m_RenderQueue.isEmpty()) {
+            me->m_RenderQueueNotEmpty.wait(&me->m_FrameQueueLock);
+        }
+
+        if (me->m_Stopping) {
+            // Exit this thread
+            me->m_FrameQueueLock.unlock();
+            break;
+        }
+
+        AVFrame* frame = me->m_RenderQueue.dequeue();
+        me->m_FrameQueueLock.unlock();
+
+        me->renderFrame(frame);
+    }""",
+        """    FluxLinkZoomClient::instance().setWakeCallback([](void* ctx) {
+        Pacer* p = reinterpret_cast<Pacer*>(ctx);
+        p->m_FrameQueueLock.lock();
+        p->m_RenderQueueNotEmpty.wakeAll();
+        p->m_FrameQueueLock.unlock();
+    }, me);
+
+    while (!me->m_Stopping) {
+        // Wait for the renderer to be ready for the next frame
+        me->m_VsyncRenderer->waitToRender();
+
+        // Acquire the frame queue lock to protect the queue and
+        // the not empty condition
+        me->m_FrameQueueLock.lock();
+
+        // Wait for a frame to be ready to render (or short tick while zoomed/animating)
+        bool zoomRedraw = false;
+        while (!me->m_Stopping && me->m_RenderQueue.isEmpty()) {
+            if (FluxLinkZoomClient::instance().isZoomed() ||
+                FluxLinkZoomClient::instance().hasActiveWork()) {
+                me->m_RenderQueueNotEmpty.wait(&me->m_FrameQueueLock, 8);
+                if (!me->m_Stopping && me->m_RenderQueue.isEmpty() &&
+                    me->m_DeferredFreeFrame != nullptr &&
+                    FluxLinkZoomClient::instance().tickAndNeedsRedraw()) {
+                    zoomRedraw = true;
+                    break;
+                }
+            }
+            else {
+                me->m_RenderQueueNotEmpty.wait(&me->m_FrameQueueLock);
+            }
+        }
+
+        if (me->m_Stopping) {
+            // Exit this thread
+            me->m_FrameQueueLock.unlock();
+            break;
+        }
+
+        if (zoomRedraw) {
+            AVFrame* deferred = me->m_DeferredFreeFrame;
+            me->m_FrameQueueLock.unlock();
+            me->m_VsyncRenderer->renderFrame(deferred);
+            continue;
+        }
+
+        AVFrame* frame = me->m_RenderQueue.dequeue();
+        me->m_FrameQueueLock.unlock();
+
+        me->renderFrame(frame);
+    }
+
+    FluxLinkZoomClient::instance().setWakeCallback(nullptr, nullptr);""",
+        "pacer.cpp wake callback and smooth zoom redraw loop",
+    )
+    replace_exact(
+        pacer_cpp,
+        """    m_Stopping = true;""",
+        """    FluxLinkZoomClient::instance().setWakeCallback(nullptr, nullptr);
+    m_Stopping = true;""",
+        "pacer.cpp clear wake callback before teardown",
+    )
+
+    # 5. input.h: declare refreshZoomPointerIfNeeded
+    input_h = root / "app/streaming/input/input.h"
+    replace_exact(
+        input_h,
+        "    void syncFluxCursorMode();",
+        "    void syncFluxCursorMode();\n\n    void refreshZoomPointerIfNeeded();",
+        "input.h declare refreshZoomPointerIfNeeded",
+    )
+
+    # 6. mouse.cpp: coordinate mapping, edge-follow pointer tracking, Ctrl+Alt+Wheel zoom
+    mouse_cpp = root / "app/streaming/input/mouse.cpp"
+    replace_exact(
+        mouse_cpp,
+        '#include "fluxlink_cursor_client.h"',
+        '#include "fluxlink_cursor_client.h"\n#include "fluxlink_zoom_client.h"',
+        "mouse.cpp include fluxlink_zoom_client.h",
+    )
+    replace_exact(
+        mouse_cpp,
+        """void SdlInputHandler::syncFluxCursorMode() {
+    FluxLinkCursorClient::instance().syncMode(
+        m_AbsoluteMouseMode,
+        isCaptureActive(),
+        SDL_GetRelativeMouseMode() == SDL_TRUE,
+        m_MouseWasInVideoRegion
+    );
+}""",
+        """void SdlInputHandler::syncFluxCursorMode() {
+    FluxLinkCursorClient::instance().syncMode(
+        m_AbsoluteMouseMode,
+        isCaptureActive(),
+        SDL_GetRelativeMouseMode() == SDL_TRUE,
+        m_MouseWasInVideoRegion
+    );
+}
+
+void SdlInputHandler::refreshZoomPointerIfNeeded() {
+    if (!m_Window || !m_AbsoluteMouseMode || !isCaptureActive() || !m_MouseWasInVideoRegion) {
+        return;
+    }
+    if (!FluxLinkZoomClient::instance().isZoomed() &&
+        !FluxLinkZoomClient::instance().hasActiveWork()) {
+        return;
+    }
+    int windowWidth = 0, windowHeight = 0;
+    int mx = 0, my = 0;
+    SDL_GetWindowSize(m_Window, &windowWidth, &windowHeight);
+    SDL_GetMouseState(&mx, &my);
+    SDL_Rect src = {0, 0, m_StreamWidth, m_StreamHeight};
+    SDL_Rect dst = {0, 0, windowWidth, windowHeight};
+    StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+    if (dst.w <= 0 || dst.h <= 0) {
+        return;
+    }
+    const double lx = qBound(0.0, static_cast<double>(mx - dst.x) / dst.w, 1.0);
+    const double ly = qBound(0.0, static_cast<double>(my - dst.y) / dst.h, 1.0);
+    double rx = lx, ry = ly;
+    FluxLinkZoomClient::instance().mapLocalToRemote(lx, ly, rx, ry);
+    static uint64_t s_lastZoomRevSent = 0;
+    const uint64_t curRev = FluxLinkZoomClient::instance().revision();
+    if (curRev != s_lastZoomRevSent) {
+        s_lastZoomRevSent = curRev;
+        const short mappedX = static_cast<short>(qBound(0, static_cast<int>(std::lround(rx * dst.w)), dst.w));
+        const short mappedY = static_cast<short>(qBound(0, static_cast<int>(std::lround(ry * dst.h)), dst.h));
+        LiSendMousePositionEvent(mappedX, mappedY, dst.w, dst.h);
+    }
+}""",
+        "mouse.cpp add refreshZoomPointerIfNeeded",
+    )
+    replace_exact(
+        mouse_cpp,
+        """    m_MouseWasInVideoRegion = false;
+    FluxLinkCursorClient::instance().syncMode(""",
+        """    m_MouseWasInVideoRegion = false;
+    FluxLinkZoomClient::instance().onPointerMove(0.5, 0.5, false);
+    FluxLinkCursorClient::instance().syncMode(""",
+        "mouse.cpp stop edge pan on mouse leave",
+    )
+    replace_exact(
+        mouse_cpp,
+        """        // Clamp motion to the video region
+        x = qMin(qMax(x - dst.x, 0), dst.w);
+        y = qMin(qMax(y - dst.y, 0), dst.h);
+
+        // Send the mouse position update if one of the following is true:""",
+        """        // Clamp motion to the video region
+        x = qMin(qMax(x - dst.x, 0), dst.w);
+        y = qMin(qMax(y - dst.y, 0), dst.h);
+
+        // Track edge-follow panning and map local zoomed coordinate back to full remote desktop
+        if (dst.w > 0 && dst.h > 0) {
+            const double lx = qBound(0.0, static_cast<double>(x) / dst.w, 1.0);
+            const double ly = qBound(0.0, static_cast<double>(y) / dst.h, 1.0);
+            FluxLinkZoomClient::instance().onPointerMove(lx, ly, mouseInVideoRegion);
+            if (FluxLinkZoomClient::instance().isZoomed()) {
+                double rx = lx, ry = ly;
+                FluxLinkZoomClient::instance().mapLocalToRemote(lx, ly, rx, ry);
+                x = qBound(0, static_cast<int>(std::lround(rx * dst.w)), dst.w);
+                y = qBound(0, static_cast<int>(std::lround(ry * dst.h)), dst.h);
+            }
+        }
+
+        // Send the mouse position update if one of the following is true:""",
+        "mouse.cpp map zoomed pointer coordinates and update edge pan",
+    )
+    replace_exact(
+        mouse_cpp,
+        """    if (m_AbsoluteMouseMode) {
+        int mouseX, mouseY;
+        SDL_GetMouseState(&mouseX, &mouseY);
+        if (!isMouseInVideoRegion(mouseX, mouseY)) {
+            // Ignore scroll events outside the video region
+            return;
+        }
+    }""",
+        """    if (m_AbsoluteMouseMode) {
+        int mouseX, mouseY;
+        SDL_GetMouseState(&mouseX, &mouseY);
+        if (!isMouseInVideoRegion(mouseX, mouseY)) {
+            // Ignore scroll events outside the video region
+            return;
+        }
+        const SDL_Keymod mods = SDL_GetModState();
+        if ((mods & KMOD_CTRL) && (mods & KMOD_ALT) && !(mods & KMOD_SHIFT)) {
+            float deltaSteps = 0.0f;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+            deltaSteps = event->preciseY;
+#else
+            deltaSteps = static_cast<float>(event->y);
+#endif
+            if (deltaSteps != 0.0f) {
+                int windowWidth = 0, windowHeight = 0;
+                SDL_GetWindowSize(m_Window, &windowWidth, &windowHeight);
+                SDL_Rect src = {0, 0, m_StreamWidth, m_StreamHeight};
+                SDL_Rect dst = {0, 0, windowWidth, windowHeight};
+                StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+                const double lx = dst.w > 0 ? qBound(0.0, static_cast<double>(mouseX - dst.x) / dst.w, 1.0) : 0.5;
+                const double ly = dst.h > 0 ? qBound(0.0, static_cast<double>(mouseY - dst.y) / dst.h, 1.0) : 0.5;
+                FluxLinkZoomClient::instance().zoomWheel(deltaSteps, lx, ly);
+                return;
+            }
+        }
+    }""",
+        "mouse.cpp Ctrl+Alt+Wheel viewport zoom",
+    )
+
+    # 7. keyboard.cpp: Ctrl+Alt+= / - / 0 / Arrows (without Shift), swallow matching key-up
+    kb_cpp = root / "app/streaming/input/keyboard.cpp"
+    replace_exact(
+        kb_cpp,
+        '#include "SDL_compat.h"',
+        '#include "SDL_compat.h"\n#include "fluxlink_zoom_client.h"\n#include <QSet>',
+        "keyboard.cpp include fluxlink_zoom_client.h",
+    )
+    replace_exact(
+        kb_cpp,
+        """    if (event->repeat) {
+        // Ignore repeat key down events
+        SDL_assert(event->state == SDL_PRESSED);
+        return;
+    }""",
+        """    static QSet<int> s_swallowedZoomScancodes;
+    if (event->state == SDL_RELEASED && s_swallowedZoomScancodes.remove(event->keysym.scancode)) {
+        return;
+    }
+
+    if (event->repeat) {
+        // Ignore repeat key down events
+        SDL_assert(event->state == SDL_PRESSED);
+        return;
+    }
+
+    // FluxLink viewport zoom shortcuts: Ctrl+Alt+= / - / 0 / Arrows (without Shift)
+    if (event->state == SDL_PRESSED &&
+            (event->keysym.mod & KMOD_CTRL) &&
+            (event->keysym.mod & KMOD_ALT) &&
+            !(event->keysym.mod & KMOD_SHIFT)) {
+        bool handledZoom = true;
+        switch (event->keysym.scancode) {
+        case SDL_SCANCODE_EQUALS:
+        case SDL_SCANCODE_KP_PLUS:
+            FluxLinkZoomClient::instance().stepZoom(+1);
+            break;
+        case SDL_SCANCODE_MINUS:
+        case SDL_SCANCODE_KP_MINUS:
+            FluxLinkZoomClient::instance().stepZoom(-1);
+            break;
+        case SDL_SCANCODE_0:
+        case SDL_SCANCODE_KP_0:
+            FluxLinkZoomClient::instance().reset(false);
+            break;
+        case SDL_SCANCODE_LEFT:
+            FluxLinkZoomClient::instance().panByVisibleFraction(-0.08, 0.0);
+            break;
+        case SDL_SCANCODE_RIGHT:
+            FluxLinkZoomClient::instance().panByVisibleFraction(0.08, 0.0);
+            break;
+        case SDL_SCANCODE_UP:
+            FluxLinkZoomClient::instance().panByVisibleFraction(0.0, -0.08);
+            break;
+        case SDL_SCANCODE_DOWN:
+            FluxLinkZoomClient::instance().panByVisibleFraction(0.0, 0.08);
+            break;
+        default:
+            handledZoom = false;
+            break;
+        }
+        if (handledZoom) {
+            s_swallowedZoomScancodes.insert(event->keysym.scancode);
+            return;
+        }
+    }""",
+        "keyboard.cpp handle Ctrl+Alt zoom and pan shortcuts",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("Usage: apply-patch.py <moonlight-qt-source-root>", file=sys.stderr)
@@ -1049,6 +1649,7 @@ def main() -> int:
         patch_fluxlink_b2_cursor_api,
         patch_fluxlink_b2_player_sources,
         patch_fluxlink_b2_input_and_session,
+        patch_fluxlink_zoom,
     ]
     for step in steps:
         step(root)
