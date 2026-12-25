@@ -1082,11 +1082,17 @@ def patch_fluxlink_zoom(root: Path) -> None:
         }
         if (!SDL_WaitEventTimeout(&event, fluxWaitMs)) {
             m_InputHandler->flushPendingAbsoluteMouseIfDue();
+            if (FluxLinkZoomClient::instance().isZoomed() || FluxLinkZoomClient::instance().hasActiveWork()) {
+                FluxLinkCursorClient::instance().onWindowGeometryChanged();
+            }
             m_InputHandler->refreshZoomPointerIfNeeded();
             presence.runCallbacks();
             continue;
         }
         m_InputHandler->flushPendingAbsoluteMouseIfDue();
+        if (FluxLinkZoomClient::instance().isZoomed() || FluxLinkZoomClient::instance().hasActiveWork()) {
+            FluxLinkCursorClient::instance().onWindowGeometryChanged();
+        }
         m_InputHandler->refreshZoomPointerIfNeeded();""",
         "session.cpp 8ms wait and zoom pointer refresh",
     )
@@ -1403,6 +1409,17 @@ def patch_fluxlink_zoom(root: Path) -> None:
     )
     replace_exact(
         pacer_cpp,
+        """    // Render it
+    m_VsyncRenderer->renderFrame(frame);""",
+        """    // Advance smooth zoom animation and edge-follow pan on continuous frames
+    FluxLinkZoomClient::instance().tickAndNeedsRedraw();
+
+    // Render it
+    m_VsyncRenderer->renderFrame(frame);""",
+        "pacer.cpp tick zoom before rendering live frames",
+    )
+    replace_exact(
+        pacer_cpp,
         """    m_Stopping = true;""",
         """    FluxLinkZoomClient::instance().setWakeCallback(nullptr, nullptr);
     m_Stopping = true;""",
@@ -1494,7 +1511,10 @@ void SdlInputHandler::refreshZoomPointerIfNeeded() {
         y = qMin(qMax(y - dst.y, 0), dst.h);
 
         // Send the mouse position update if one of the following is true:""",
-        """        // Clamp motion to the video region
+        """        const Sint32 fluxLocalWinX = x;
+        const Sint32 fluxLocalWinY = y;
+
+        // Clamp motion to the video region
         x = qMin(qMax(x - dst.x, 0), dst.w);
         y = qMin(qMax(y - dst.y, 0), dst.h);
 
@@ -1513,6 +1533,12 @@ void SdlInputHandler::refreshZoomPointerIfNeeded() {
 
         // Send the mouse position update if one of the following is true:""",
         "mouse.cpp map zoomed pointer coordinates and update edge pan",
+    )
+    replace_exact(
+        mouse_cpp,
+        "const bool fluxWarpEcho = FluxLinkCursorClient::instance().consumeWarpEcho(x, y);",
+        "const bool fluxWarpEcho = FluxLinkCursorClient::instance().consumeWarpEcho(fluxLocalWinX, fluxLocalWinY);",
+        "mouse.cpp use local window coords for warp echo suppression",
     )
     replace_exact(
         mouse_cpp,
@@ -1575,17 +1601,13 @@ void SdlInputHandler::refreshZoomPointerIfNeeded() {
         return;
     }
 
-    if (event->repeat) {
-        // Ignore repeat key down events
-        SDL_assert(event->state == SDL_PRESSED);
-        return;
-    }
-
     // FluxLink viewport zoom shortcuts: Ctrl+Alt+= / - / 0 / Arrows (without Shift)
+    // Placed before repeat filter so holding Arrows or +/- pans/zooms continuously.
     if (event->state == SDL_PRESSED &&
             (event->keysym.mod & KMOD_CTRL) &&
             (event->keysym.mod & KMOD_ALT) &&
             !(event->keysym.mod & KMOD_SHIFT)) {
+        bool isZoomReset = false;
         bool handledZoom = true;
         switch (event->keysym.scancode) {
         case SDL_SCANCODE_EQUALS:
@@ -1598,7 +1620,10 @@ void SdlInputHandler::refreshZoomPointerIfNeeded() {
             break;
         case SDL_SCANCODE_0:
         case SDL_SCANCODE_KP_0:
-            FluxLinkZoomClient::instance().reset(false);
+            isZoomReset = true;
+            if (!event->repeat) {
+                FluxLinkZoomClient::instance().reset(false);
+            }
             break;
         case SDL_SCANCODE_LEFT:
             FluxLinkZoomClient::instance().panByVisibleFraction(-0.08, 0.0);
@@ -1617,9 +1642,17 @@ void SdlInputHandler::refreshZoomPointerIfNeeded() {
             break;
         }
         if (handledZoom) {
-            s_swallowedZoomScancodes.insert(event->keysym.scancode);
+            if (!isZoomReset || !event->repeat) {
+                s_swallowedZoomScancodes.insert(event->keysym.scancode);
+            }
             return;
         }
+    }
+
+    if (event->repeat) {
+        // Ignore repeat key down events
+        SDL_assert(event->state == SDL_PRESSED);
+        return;
     }""",
         "keyboard.cpp handle Ctrl+Alt zoom and pan shortcuts",
     )

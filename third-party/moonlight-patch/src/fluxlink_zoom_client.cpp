@@ -96,7 +96,7 @@ void FluxLinkZoomClient::reset(bool immediate) {
         m_TargetZoom = 1.0;
         m_TargetCenterX = 0.5;
         m_TargetCenterY = 0.5;
-        m_HasCustomAnchor = false;
+        m_HasCustomAnchor = !immediate;
         m_EdgePanActive = false;
         if (immediate) {
             m_CurrentZoom = 1.0;
@@ -122,7 +122,7 @@ void FluxLinkZoomClient::setTargetPercent(int percent, bool resetCenter, bool im
             m_TargetCenterX = 0.5;
             m_TargetCenterY = 0.5;
             m_HasCustomAnchor = true;
-            if (immediate || target <= 1.001) {
+            if (immediate) {
                 m_CenterX = 0.5;
                 m_CenterY = 0.5;
             }

@@ -160,7 +160,13 @@ void FluxLinkCursorClient::attachWindow(SDL_Window* window, int streamWidth, int
     m_HasWarpGuard = false;
     m_LocalCursorActive.store(false, std::memory_order_release);
 
-    if (m_KillSwitch || !m_Window) {
+    if (!m_Window) {
+        return;
+    }
+
+    installWin32Subclass();
+
+    if (m_KillSwitch) {
         return;
     }
 
@@ -171,8 +177,6 @@ void FluxLinkCursorClient::attachWindow(SDL_Window* window, int streamWidth, int
     cbs.onCursorWarp = &FluxLinkCursorClient::onCursorWarpCb;
     LiSetFluxCursorCallbacks(&cbs);
     processPendingEvents();
-
-    installWin32Subclass();
 }
 
 void FluxLinkCursorClient::detachWindow() {
