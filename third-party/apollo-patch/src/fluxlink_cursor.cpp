@@ -18,6 +18,9 @@ constexpr size_t kMaxOutboundQueue = 32;
 constexpr auto kClientInputWarpSuppress = std::chrono::milliseconds(120);
 constexpr auto kWarpCooldown = std::chrono::milliseconds(80);
 constexpr auto kWgcPollInterval = std::chrono::milliseconds(8);
+constexpr auto kSwCursorCheckInterval = std::chrono::milliseconds(50);
+constexpr auto kSwCursorInputWindow = std::chrono::milliseconds(250);
+constexpr auto kSwCursorNoHwThreshold = std::chrono::milliseconds(150);
 constexpr int kWarpJumpThresholdPx = 12;
 
 uint64_t fnv1a_hash(uint16_t w, uint16_t h, int16_t hot_x, int16_t hot_y, const std::vector<uint8_t> &rgba) {
@@ -224,6 +227,9 @@ void CursorSync::on_hello(bool proto_v2_ok) {
   outbound_.clear();
 #ifdef _WIN32
   last_hcursor_ = nullptr;
+  sw_cursor_fallback_ = false;
+  last_dxgi_hw_cursor_tp_ = {};
+  last_sw_check_tp_ = {};
 #endif
 }
 
@@ -239,6 +245,9 @@ void CursorSync::on_session_stop() {
   has_last_pos_ = false;
 #ifdef _WIN32
   last_hcursor_ = nullptr;
+  sw_cursor_fallback_ = false;
+  last_dxgi_hw_cursor_tp_ = {};
+  last_sw_check_tp_ = {};
 #endif
 }
 
@@ -253,6 +262,9 @@ void CursorSync::set_client_local_cursor(bool enabled) {
     last_sent_hash_ = 0;
 #ifdef _WIN32
     last_hcursor_ = nullptr;
+    sw_cursor_fallback_ = false;
+    last_dxgi_hw_cursor_tp_ = {};
+    last_sw_check_tp_ = {};
 #endif
     if (has_last_shape_ && proto_v2_active_.load(std::memory_order_acquire)) {
       send_shape_or_set_locked(last_shape_);
@@ -388,7 +400,7 @@ void CursorSync::submit_rgba_shape(std::vector<uint8_t> rgba,
 void CursorSync::handle_position_update(int x, int y, int display_w, int display_h, bool visible) {
   std::lock_guard<std::mutex> lock(mutex_);
   const bool active = is_local_cursor_active();
-  if (active && visible != last_sent_visible_ && last_sent_hash_ != 0) {
+  if (active && visible != last_sent_visible_ && (last_sent_hash_ != 0 || !visible)) {
     flux_cursor_set_t set_msg {};
     set_msg.hash = last_sent_hash_;
     set_msg.visible = visible ? 1u : 0u;
@@ -532,6 +544,118 @@ void CursorSync::on_dxgi_shape(const uint8_t *data, size_t size, const DXGI_OUTD
 
 void CursorSync::on_dxgi_position(int x, int y, int display_w, int display_h, bool visible) {
   handle_position_update(x, y, display_w, display_h, visible);
+}
+
+void CursorSync::on_dxgi_frame(int offset_x,
+                               int offset_y,
+                               int display_w,
+                               int display_h,
+                               bool had_mouse_update,
+                               bool hw_pointer_visible) {
+  if (kill_switch_ || !is_local_cursor_active()) {
+    return;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (had_mouse_update && hw_pointer_visible) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_dxgi_hw_cursor_tp_ = now;
+    if (sw_cursor_fallback_) {
+      sw_cursor_fallback_ = false;
+      BOOST_LOG(info) << "FluxLink DXGI hardware cursor restored; re-enabling client local cursor";
+      if (has_last_shape_) {
+        last_shape_.visible = true;
+        send_shape_or_set_locked(last_shape_);
+      } else {
+        flux_cursor_set_t set_msg {};
+        set_msg.hash = last_sent_hash_;
+        set_msg.visible = 1u;
+        std::vector<uint8_t> body(sizeof(set_msg));
+        std::memcpy(body.data(), &set_msg, sizeof(set_msg));
+        enqueue_locked(FLUX_PTYPE_CURSOR_SET, std::move(body));
+        last_sent_visible_ = true;
+      }
+    }
+    return;
+  }
+
+  if (had_mouse_update && !hw_pointer_visible) {
+    CURSORINFO ci {};
+    ci.cbSize = sizeof(ci);
+    if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0 &&
+        ci.ptScreenPos.x >= offset_x && ci.ptScreenPos.x < offset_x + display_w &&
+        ci.ptScreenPos.y >= offset_y && ci.ptScreenPos.y < offset_y + display_h) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!sw_cursor_fallback_) {
+        sw_cursor_fallback_ = true;
+        BOOST_LOG(info) << "FluxLink detected DWM software cursor (HW pointer hidden); hiding client local cursor";
+      }
+      if (last_sent_visible_) {
+        flux_cursor_set_t set_msg {};
+        set_msg.hash = last_sent_hash_;
+        set_msg.visible = 0u;
+        std::vector<uint8_t> body(sizeof(set_msg));
+        std::memcpy(body.data(), &set_msg, sizeof(set_msg));
+        enqueue_locked(FLUX_PTYPE_CURSOR_SET, std::move(body));
+        last_sent_visible_ = false;
+      }
+    }
+    return;
+  }
+
+  // !had_mouse_update: detect Windows DWM falling back to software cursor (e.g. 150% DPI on IddCx)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sw_cursor_fallback_) {
+      return;
+    }
+    if (last_sw_check_tp_.time_since_epoch().count() != 0 && (now - last_sw_check_tp_) < kSwCursorCheckInterval) {
+      return;
+    }
+    last_sw_check_tp_ = now;
+    const bool input_recent =
+      last_client_input_tp_.time_since_epoch().count() != 0 &&
+      (now - last_client_input_tp_) <= kSwCursorInputWindow;
+    if (!input_recent) {
+      return;
+    }
+    const bool hw_stale =
+      last_dxgi_hw_cursor_tp_.time_since_epoch().count() == 0 ||
+      (now - last_dxgi_hw_cursor_tp_) >= kSwCursorNoHwThreshold;
+    if (!hw_stale) {
+      return;
+    }
+  }
+
+  CURSORINFO ci {};
+  ci.cbSize = sizeof(ci);
+  if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0) {
+    return;
+  }
+  if (ci.ptScreenPos.x < offset_x || ci.ptScreenPos.x >= offset_x + display_w ||
+      ci.ptScreenPos.y < offset_y || ci.ptScreenPos.y >= offset_y + display_h) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!is_local_cursor_active() || sw_cursor_fallback_) {
+    return;
+  }
+  if (last_dxgi_hw_cursor_tp_.time_since_epoch().count() != 0 &&
+      (std::chrono::steady_clock::now() - last_dxgi_hw_cursor_tp_) < kSwCursorNoHwThreshold) {
+    return;
+  }
+  sw_cursor_fallback_ = true;
+  if (last_sent_visible_) {
+    flux_cursor_set_t set_msg {};
+    set_msg.hash = last_sent_hash_;
+    set_msg.visible = 0u;
+    std::vector<uint8_t> body(sizeof(set_msg));
+    std::memcpy(body.data(), &set_msg, sizeof(set_msg));
+    enqueue_locked(FLUX_PTYPE_CURSOR_SET, std::move(body));
+    last_sent_visible_ = false;
+  }
+  BOOST_LOG(info) << "FluxLink detected DWM software cursor; hiding client local cursor";
 }
 
 void CursorSync::poll_win32_cursor(int offset_x, int offset_y, int display_w, int display_h) {

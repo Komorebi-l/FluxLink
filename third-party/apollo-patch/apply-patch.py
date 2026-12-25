@@ -944,7 +944,16 @@ def patch_fluxlink_b2_display_and_input(root: Path) -> None:
     const bool blend_mouse_cursor_flag =
       (cursor_alpha.visible || cursor_xor.visible) &&
       cursor_visible &&
-      !fluxlink::CursorSync::instance().is_local_cursor_active();""",
+      !fluxlink::CursorSync::instance().is_local_cursor_active();
+
+    fluxlink::CursorSync::instance().on_dxgi_frame(
+      offset_x,
+      offset_y,
+      width,
+      height,
+      mouse_update_flag,
+      frame_info.PointerPosition.Visible != 0
+    );""",
         "display_vram.cpp DXGI position feed and suppress video blend",
     )
     replace_exact(
@@ -1011,7 +1020,15 @@ def patch_fluxlink_b2_display_and_input(root: Path) -> None:
     replace_exact(
         ram_path,
         "    if (cursor_visible && cursor.visible) {",
-        "    if (cursor_visible && cursor.visible && !fluxlink::CursorSync::instance().is_local_cursor_active()) {",
+        """    fluxlink::CursorSync::instance().on_dxgi_frame(
+      offset_x,
+      offset_y,
+      width,
+      height,
+      mouse_update_flag,
+      cursor.visible
+    );
+    if (cursor_visible && cursor.visible && !fluxlink::CursorSync::instance().is_local_cursor_active()) {""",
         "display_ram.cpp suppress video cursor blend when local cursor active",
     )
 

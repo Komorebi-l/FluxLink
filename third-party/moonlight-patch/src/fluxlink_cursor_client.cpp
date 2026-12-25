@@ -327,7 +327,11 @@ float FluxLinkCursorClient::computeCursorScale() const {
         return 1.0f;
     }
     int winW = 0, winH = 0;
+#if SDL_VERSION_ATLEAST(2, 26, 0)
+    SDL_GetWindowSizeInPixels(m_Window, &winW, &winH);
+#else
     SDL_GetWindowSize(m_Window, &winW, &winH);
+#endif
     if (winW <= 0 || winH <= 0) {
         return 1.0f;
     }
@@ -445,6 +449,9 @@ void FluxLinkCursorClient::applyCursorToSdl(bool inVideoRegion) {
 
     if (!m_HostCursorVisible) {
         SDL_ShowCursor(SDL_DISABLE);
+#ifdef Q_OS_WIN32
+        ::SetCursor(nullptr);
+#endif
         return;
     }
 

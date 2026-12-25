@@ -53,6 +53,7 @@ public:
 #ifdef _WIN32
   void on_dxgi_shape(const uint8_t *data, size_t size, const DXGI_OUTDUPL_POINTER_SHAPE_INFO &info, bool visible);
   void on_dxgi_position(int x, int y, int display_w, int display_h, bool visible);
+  void on_dxgi_frame(int offset_x, int offset_y, int display_w, int display_h, bool had_mouse_update, bool hw_pointer_visible);
   void poll_win32_cursor(int offset_x, int offset_y, int display_w, int display_h);
 #endif
 
@@ -112,6 +113,9 @@ private:
 #ifdef _WIN32
   HCURSOR last_hcursor_ = nullptr;
   std::chrono::steady_clock::time_point last_wgc_poll_tp_ {};
+  bool sw_cursor_fallback_ = false;
+  std::chrono::steady_clock::time_point last_dxgi_hw_cursor_tp_ {};
+  std::chrono::steady_clock::time_point last_sw_check_tp_ {};
 #endif
 };
 
