@@ -324,6 +324,7 @@ def patch_session_cpp(root: Path) -> None:
         SDL_VERSION(&wmInfo.version);
         if (SDL_GetWindowWMInfo(m_Window, &wmInfo) && wmInfo.subsystem == SDL_SYSWM_WINDOWS) {
             SetPropW(wmInfo.info.win.window, L"FluxLinkStreamWindow", (HANDLE)1);
+            LiSetFluxWindowHandle(wmInfo.info.win.window);
         }
     }
 #endif
@@ -633,6 +634,7 @@ typedef struct _FLUX_CURSOR_CALLBACKS {
 
 void LiSetFluxCursorCallbacks(const FLUX_CURSOR_CALLBACKS* callbacks);
 int LiSendFluxCursorMode(bool localCursorEnabled);
+void LiSetFluxWindowHandle(void* nativeHwnd);
 
 #ifdef __cplusplus""",
         "Limelight.h declare FluxLink cursor API",
@@ -685,6 +687,10 @@ int LiSendFluxCursorMode(bool localCursorEnabled) {
         ENET_PACKET_FLAG_RELIABLE,
         false
     ) ? 0 : -1;
+}
+
+void LiSetFluxWindowHandle(void* nativeHwnd) {
+    flux_telemetry_set_window(nativeHwnd);
 }
 
 static bool sendMessageAndDiscardReply(""",
@@ -1010,6 +1016,7 @@ void SdlInputHandler::syncFluxCursorMode() {
     m_InputHandler->setCaptureActive(false);""",
         """    // Restore default cursor and detach Win32 WM_SETCURSOR subclass before cleanup.
     FluxLinkCursorClient::instance().detachWindow();
+    LiSetFluxWindowHandle(nullptr);
 
     // Uncapture the mouse and hide the window immediately,
     // so we can return to the Qt GUI ASAP.

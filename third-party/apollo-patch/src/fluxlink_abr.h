@@ -111,6 +111,10 @@ namespace fluxlink {
     int still_refine_frames_left_ = 0;
     bool pending_reconfig_ = false;
     uint32_t pending_vbv_pct_ = 0;
+
+    bool minimized_ = false;
+    uint32_t pre_min_total_kbps_ = 0;
+    uint32_t pre_min_fps_ = 0;
   };
 
 }  // namespace fluxlink

@@ -74,6 +74,9 @@ namespace fluxlink {
     still_refine_pending_ = false;
     still_refine_applied_ = false;
     still_refine_frames_left_ = 0;
+    minimized_ = false;
+    pre_min_total_kbps_ = 0;
+    pre_min_fps_ = 0;
     active_ = true;
 
     BOOST_LOG(info) << "FluxLink ABR start: ceiling=" << ceiling_kbps_
@@ -108,6 +111,36 @@ namespace fluxlink {
     proto_v2_ = true;
     last_rtt_ms_ = fb.rtt_ms;
 
+    const bool is_minimized = (fb.flags & FLUX_FB_FLAG_MINIMIZED) != 0u;
+    if (is_minimized) {
+      if (!minimized_) {
+        pre_min_total_kbps_ = target_total_kbps_;
+        pre_min_fps_ = target_fps_;
+        minimized_ = true;
+        BOOST_LOG(info) << "FluxLink ABR: entering minimized power-save mode (3fps / 2000kbps)";
+      }
+      target_fps_ = std::min<uint32_t>(ceiling_fps_, 3u);
+      target_total_kbps_ = std::min<uint32_t>(ceiling_kbps_, 2000u);
+      target_fec_pct_ = 10u;
+      still_refine_pending_ = false;
+      still_refine_frames_left_ = 0;
+      recompute_video_bitrate_locked();
+      if (target_video_kbps_ != last_applied_kbps_) {
+        pending_reconfig_ = true;
+        pending_vbv_pct_ = kBaseVbvIncreasePct;
+      }
+      return;
+    } else if (minimized_) {
+      minimized_ = false;
+      target_total_kbps_ = std::clamp<uint32_t>(pre_min_total_kbps_, 1500u, ceiling_kbps_);
+      target_fps_ = std::clamp<uint32_t>(pre_min_fps_, 15u, ceiling_fps_);
+      recompute_video_bitrate_locked();
+      pending_reconfig_ = true;
+      pending_vbv_pct_ = kBaseVbvIncreasePct;
+      BOOST_LOG(info) << "FluxLink ABR: restored from minimized mode -> total="
+                      << target_total_kbps_ << "kbps fps=" << target_fps_;
+    }
+
     const auto now = std::chrono::steady_clock::now();
     // Jitter-adaptive sustained queue-growth detection so scrolling bursts or
     // normal WAN variance (e.g. 78ms UDP) do not trigger false 28% rate cuts.
@@ -129,6 +162,7 @@ namespace fluxlink {
     const uint32_t prev_video = target_video_kbps_;
     const uint32_t prev_fec = target_fec_pct_;
 
+    const uint32_t wan_fec_floor = (fb.rtt_ms >= 45u) ? 18u : (fb.rtt_ms >= 35u ? 15u : 8u);
     if (severe_congestion) {
       clean_ticks_ = 0;
       high_rate_ticks_ = 0;
@@ -152,13 +186,14 @@ namespace fluxlink {
         target_total_kbps_ = std::max<uint32_t>(1500u, (target_total_kbps_ * 88u) / 100u);
         last_cut_time_ = now;
       }
-      target_fec_pct_ = std::clamp<uint32_t>(target_fec_pct_, 10u, 18u);
+      target_fec_pct_ = std::clamp<uint32_t>(target_fec_pct_, std::max<uint32_t>(10u, wan_fec_floor), 20u);
     } else if (random_loss) {
       clean_ticks_ = 0;
       high_rate_ticks_ = 0;
       // Raise FEC up to 35% cap while deducting its share from video bitrate.
-      target_fec_pct_ = std::clamp<uint32_t>((fb.raw_loss_permille * 2u) / 1u + 15u, 25u, 35u);
-      if (fb.raw_loss_permille >= 20u) {
+      target_fec_pct_ = std::clamp<uint32_t>((fb.raw_loss_permille * 2u) / 1u + 15u, std::max<uint32_t>(22u, wan_fec_floor), 35u);
+      const uint32_t cut_loss_thresh = (fb.rtt_ms >= 35u) ? 30u : 20u;
+      if (fb.raw_loss_permille >= cut_loss_thresh) {
         target_total_kbps_ = std::max<uint32_t>(1500u, (target_total_kbps_ * 92u) / 100u);
       }
     } else if (lan_clean) {
@@ -170,7 +205,8 @@ namespace fluxlink {
       }
     } else if (clean_link) {
       clean_ticks_++;
-      target_fec_pct_ = (target_fec_pct_ > 10u) ? std::max<uint32_t>(10u, target_fec_pct_ - 5u) : 8u;
+      const uint32_t floor_fec = (fb.rtt_ms >= 35u) ? wan_fec_floor : 8u;
+      target_fec_pct_ = (target_fec_pct_ > floor_fec) ? std::max<uint32_t>(floor_fec, target_fec_pct_ - 5u) : floor_fec;
       if (clean_ticks_ >= 6u && target_total_kbps_ < ceiling_kbps_) {
         const uint32_t bump = std::max<uint32_t>(1000u, (target_total_kbps_ * 12u) / 100u);
         target_total_kbps_ = std::min<uint32_t>(ceiling_kbps_, target_total_kbps_ + bump);
@@ -179,7 +215,7 @@ namespace fluxlink {
     } else {
       // Mild jitter (2-4‰ loss, no sustained queue growth)
       clean_ticks_ = 0;
-      target_fec_pct_ = std::clamp<uint32_t>(target_fec_pct_, 12u, 20u);
+      target_fec_pct_ = std::clamp<uint32_t>(target_fec_pct_, std::max<uint32_t>(12u, wan_fec_floor), 22u);
     }
 
     recompute_video_bitrate_locked();
@@ -290,7 +326,7 @@ namespace fluxlink {
       last_encode_time_ = now;
       return true;
     }
-    const auto min_interval = std::chrono::microseconds(1'000'000u / std::max<uint32_t>(target_fps_, 15u));
+    const auto min_interval = std::chrono::microseconds(1'000'000u / std::max<uint32_t>(target_fps_, minimized_ ? 1u : 15u));
     if (last_encode_time_.time_since_epoch().count() == 0 || now - last_encode_time_ >= min_interval) {
       last_encode_time_ = now;
       return true;

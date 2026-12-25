@@ -31,6 +31,11 @@ typedef struct flux_tel_state_s {
     int64_t delay_grad_sum_us;
     uint16_t active_sample_cnt;
     uint32_t last_motion_us;
+
+    void *native_hwnd;
+    bool minimized_override;
+    bool minimized_active;
+    uint32_t minimized_since_us;
 } flux_tel_state_t;
 
 static flux_tel_state_t g_tel;
@@ -82,6 +87,30 @@ void flux_telemetry_reset(void) {
     g_tel.delay_grad_sum_us = 0;
     g_tel.active_sample_cnt = 0;
     g_tel.last_motion_us = now_us;
+    g_tel.minimized_active = false;
+    g_tel.minimized_since_us = 0;
+    PltUnlockMutex(&g_tel.lock);
+}
+
+void flux_telemetry_set_window(void *native_hwnd) {
+    ensure_init();
+    PltLockMutex(&g_tel.lock);
+    g_tel.native_hwnd = native_hwnd;
+    if (native_hwnd == NULL) {
+        g_tel.minimized_active = false;
+        g_tel.minimized_since_us = 0;
+    }
+    PltUnlockMutex(&g_tel.lock);
+}
+
+void flux_telemetry_set_minimized_override(bool minimized) {
+    ensure_init();
+    PltLockMutex(&g_tel.lock);
+    g_tel.minimized_override = minimized;
+    if (!minimized) {
+        g_tel.minimized_active = false;
+        g_tel.minimized_since_us = 0;
+    }
     PltUnlockMutex(&g_tel.lock);
 }
 
@@ -168,9 +197,17 @@ void flux_telemetry_build_feedback(
     uint32_t rtt_ms,
     uint32_t rtt_var_ms
 ) {
+    flux_telemetry_build_feedback_at(out, rtt_ms, rtt_var_ms, flux_now_us32());
+}
+
+void flux_telemetry_build_feedback_at(
+    flux_net_feedback_t *out,
+    uint32_t rtt_ms,
+    uint32_t rtt_var_ms,
+    uint32_t now_us
+) {
     ensure_init();
     memset(out, 0, sizeof(*out));
-    uint32_t now_us = flux_now_us32();
 
     PltLockMutex(&g_tel.lock);
 
@@ -203,6 +240,31 @@ void flux_telemetry_build_feedback(
     uint8_t flags = 0;
     if ((uint32_t)(now_us - g_tel.last_motion_us) > 300000u) {
         flags |= FLUX_FB_FLAG_STILL;
+    }
+
+    bool is_min = g_tel.minimized_override;
+#ifdef _WIN32
+    if (!is_min && g_tel.native_hwnd != NULL) {
+        HWND hwnd = (HWND)g_tel.native_hwnd;
+        if (IsWindow(hwnd)) {
+            HWND root = GetAncestor(hwnd, GA_ROOT);
+            if (IsIconic(hwnd) || (root != NULL && IsIconic(root))) {
+                is_min = true;
+            }
+        }
+    }
+#endif
+    if (is_min) {
+        if (!g_tel.minimized_active) {
+            g_tel.minimized_active = true;
+            g_tel.minimized_since_us = now_us;
+        }
+        if ((uint32_t)(now_us - g_tel.minimized_since_us) >= 1000000u) {
+            flags |= FLUX_FB_FLAG_MINIMIZED;
+        }
+    } else {
+        g_tel.minimized_active = false;
+        g_tel.minimized_since_us = 0;
     }
 
     out->magic = FLUX_PROTO_MAGIC;
