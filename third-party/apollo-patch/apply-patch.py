@@ -1086,6 +1086,80 @@ def patch_fluxlink_b2_display_and_input(root: Path) -> None:
     )
 
 
+def patch_nvhttp_pair_safety(root: Path) -> None:
+    path = root / "src/nvhttp.cpp"
+    replace_exact(
+        path,
+        """        BOOST_LOG(debug) << sess.client.cert;
+        auto ptr = map_id_sess.emplace(sess.client.uniqueID, std::move(sess)).first;""",
+        """        BOOST_LOG(debug) << sess.client.cert;
+        map_id_sess.erase(sess.client.uniqueID);
+        auto ptr = map_id_sess.emplace(sess.client.uniqueID, std::move(sess)).first;""",
+        "nvhttp.cpp overwrite stale pairing session on fresh getservercert",
+    )
+    replace_exact(
+        path,
+        """    auto &sess = std::begin(map_id_sess)->second;
+    getservercert(sess, tree, pin);
+
+    if (!name.empty()) {
+      sess.client.name = name;
+    }
+
+    // response to the request for pin
+    std::ostringstream data;
+    pt::write_xml(data, tree);
+
+    auto &async_response = sess.async_insert_pin.response;
+    if (async_response.has_left() && async_response.left()) {
+      async_response.left()->write(data.str());
+    } else if (async_response.has_right() && async_response.right()) {
+      async_response.right()->write(data.str());
+    } else {
+      return false;
+    }
+
+    // reset async_response
+    async_response = std::decay_t<decltype(async_response.left())>();
+    // response to the current request
+    return true;""",
+        """    auto sess_it = std::begin(map_id_sess);
+    auto unique_key = sess_it->first;
+    auto &sess = sess_it->second;
+    auto async_response = std::move(sess.async_insert_pin.response);
+    sess.async_insert_pin.response = std::decay_t<decltype(async_response.left())>();
+    const bool has_left = async_response.has_left() && async_response.left();
+    const bool has_right = async_response.has_right() && async_response.right();
+    if (!has_left && !has_right) {
+      map_id_sess.erase(sess_it);
+      return false;
+    }
+
+    getservercert(sess, tree, pin);
+
+    auto after_it = map_id_sess.find(unique_key);
+    const bool paired_ok =
+      (after_it != std::end(map_id_sess)) && (tree.get<int>("root.paired", 0) == 1);
+    if (paired_ok && !name.empty()) {
+      after_it->second.client.name = name;
+    }
+
+    // response to the request for pin
+    std::ostringstream data;
+    pt::write_xml(data, tree);
+
+    if (has_left) {
+      async_response.left()->write(data.str());
+    } else {
+      async_response.right()->write(data.str());
+    }
+
+    // response to the current request
+    return paired_ok;""",
+        "nvhttp.cpp fix pin() UAF after fail_pair and report real status",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("Usage: apply-patch.py <apollo-source-root>", file=sys.stderr)
@@ -1115,6 +1189,7 @@ def main() -> int:
         patch_fluxlink_b1_stream,
         patch_fluxlink_b2_stream,
         patch_fluxlink_b2_display_and_input,
+        patch_nvhttp_pair_safety,
     ]
     for step in steps:
         step(root)
