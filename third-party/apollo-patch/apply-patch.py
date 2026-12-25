@@ -1396,6 +1396,201 @@ std::wstring createVirtualDisplay(
     )
 
 
+def patch_video_encoder_resilience(root: Path) -> None:
+    v_path = root / "src/video.cpp"
+    replace_exact(
+        v_path,
+        """  bool validate_encoder(encoder_t &encoder, bool expect_failure) {
+    const auto output_name {display_device::map_output_name(config::video.output_name)};
+    std::shared_ptr<platf::display_t> disp;""",
+        """  bool validate_encoder(encoder_t &encoder, bool expect_failure) {
+    auto output_name {display_device::map_output_name(config::video.output_name)};
+    std::shared_ptr<platf::display_t> disp;""",
+        "video.cpp mutable output_name in validate_encoder",
+    )
+
+    replace_exact(
+        v_path,
+        """    // If the encoder isn't supported at all (not even H.264), bail early
+    reset_display(disp, encoder.platform_formats->dev_type, output_name, config_autoselect);
+    if (!disp) {
+      return false;
+    }""",
+        """    // If the encoder isn't supported at all (not even H.264), bail early
+    reset_display(disp, encoder.platform_formats->dev_type, output_name, config_autoselect);
+    if (!disp) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      output_name = display_device::map_output_name(config::video.output_name);
+      reset_display(disp, encoder.platform_formats->dev_type, output_name, config_autoselect);
+    }
+    if (!disp && !output_name.empty()) {
+      output_name.clear();
+      reset_display(disp, encoder.platform_formats->dev_type, output_name, config_autoselect);
+    }
+    if (!disp) {
+      return false;
+    }""",
+        "video.cpp retry initial SDR reset_display",
+    )
+
+    replace_exact(
+        v_path,
+        """      const config_t generic_hdr_config = {1920, 1080, 60, 1000, 1, 0, 3, 1, 1, 0};
+
+      // Reset the display since we're switching from SDR to HDR
+      reset_display(disp, encoder.platform_formats->dev_type, output_name, generic_hdr_config);
+      if (!disp) {
+        return false;
+      }
+
+      auto test_hdr_and_yuv444 = [&](auto &flag_map, auto video_format) {
+        auto config = generic_hdr_config;
+        config.videoFormat = video_format;
+
+        if (!flag_map[encoder_t::PASSED]) {
+          return;
+        }
+
+        auto encoder_codec_name = encoder.codec_from_config(config).name;
+
+        // Test 4:4:4 HDR first. If 4:4:4 is supported, 4:2:0 should also be supported.
+        config.chromaSamplingType = 1;
+        if ((encoder.flags & YUV444_SUPPORT) &&
+            disp->is_codec_supported(encoder_codec_name, config) &&
+            validate_config(disp, encoder, config) >= 0) {
+          flag_map[encoder_t::DYNAMIC_RANGE] = true;
+          flag_map[encoder_t::YUV444] = true;
+          return;
+        } else {
+          flag_map[encoder_t::YUV444] = false;
+        }
+
+        // Test 4:2:0 HDR
+        config.chromaSamplingType = 0;
+        if (disp->is_codec_supported(encoder_codec_name, config) &&
+            validate_config(disp, encoder, config) >= 0) {
+          flag_map[encoder_t::DYNAMIC_RANGE] = true;
+        } else {
+          flag_map[encoder_t::DYNAMIC_RANGE] = false;
+        }
+      };
+
+      // HDR is not supported with H.264. Don't bother even trying it.
+      encoder.h264[encoder_t::DYNAMIC_RANGE] = false;
+
+      test_hdr_and_yuv444(encoder.hevc, 1);
+      test_hdr_and_yuv444(encoder.av1, 2);""",
+        """      const config_t generic_hdr_config = {1920, 1080, 60, 1000, 1, 0, 3, 1, 1, 0};
+
+      // Reset the display since we're switching from SDR to HDR
+      reset_display(disp, encoder.platform_formats->dev_type, output_name, generic_hdr_config);
+      for (int hdr_retry = 0; !disp && hdr_retry < 2; ++hdr_retry) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        if (hdr_retry == 0) {
+          output_name = display_device::map_output_name(config::video.output_name);
+        } else if (!output_name.empty()) {
+          output_name.clear();
+        }
+        reset_display(disp, encoder.platform_formats->dev_type, output_name, generic_hdr_config);
+      }
+
+      // HDR is not supported with H.264. Don't bother even trying it.
+      encoder.h264[encoder_t::DYNAMIC_RANGE] = false;
+
+      if (!disp) {
+        // FluxLink: never discard a passing hardware encoder due to transient DXGI churn during HDR probe.
+        BOOST_LOG(warning) << "FluxLink: HDR display probe failed transiently for ["sv << encoder.name << "], keeping verified SDR capabilities"sv;
+        encoder.hevc[encoder_t::DYNAMIC_RANGE] = false;
+        encoder.av1[encoder_t::DYNAMIC_RANGE] = false;
+
+        if (encoder.flags & YUV444_SUPPORT) {
+          output_name = display_device::map_output_name(config::video.output_name);
+          reset_display(disp, encoder.platform_formats->dev_type, output_name, config_autoselect);
+          if (!disp && !output_name.empty()) {
+            output_name.clear();
+            reset_display(disp, encoder.platform_formats->dev_type, output_name, config_autoselect);
+          }
+          auto test_sdr_yuv444 = [&](auto &flag_map, auto video_format) {
+            if (!flag_map[encoder_t::PASSED] || !disp) {
+              flag_map[encoder_t::YUV444] = false;
+              return;
+            }
+            config_t sdr_444_cfg {1920, 1080, 60, 1000, 1, 0, 1, 0, 0, 1};
+            sdr_444_cfg.videoFormat = video_format;
+            auto encoder_codec_name = encoder.codec_from_config(sdr_444_cfg).name;
+            flag_map[encoder_t::YUV444] = disp->is_codec_supported(encoder_codec_name, sdr_444_cfg) &&
+                                          validate_config(disp, encoder, sdr_444_cfg) >= 0;
+          };
+          test_sdr_yuv444(encoder.hevc, 1);
+          test_sdr_yuv444(encoder.av1, 2);
+        } else {
+          encoder.hevc[encoder_t::YUV444] = false;
+          encoder.av1[encoder_t::YUV444] = false;
+        }
+      } else {
+        auto test_hdr_and_yuv444 = [&](auto &flag_map, auto video_format) {
+          auto config = generic_hdr_config;
+          config.videoFormat = video_format;
+
+          if (!flag_map[encoder_t::PASSED]) {
+            return;
+          }
+
+          auto encoder_codec_name = encoder.codec_from_config(config).name;
+
+          // Test 4:4:4 HDR first. If 4:4:4 is supported, 4:2:0 should also be supported.
+          config.chromaSamplingType = 1;
+          if ((encoder.flags & YUV444_SUPPORT) &&
+              disp->is_codec_supported(encoder_codec_name, config) &&
+              validate_config(disp, encoder, config) >= 0) {
+            flag_map[encoder_t::DYNAMIC_RANGE] = true;
+            flag_map[encoder_t::YUV444] = true;
+            return;
+          } else {
+            flag_map[encoder_t::YUV444] = false;
+          }
+
+          // Test 4:2:0 HDR
+          config.chromaSamplingType = 0;
+          if (disp->is_codec_supported(encoder_codec_name, config) &&
+              validate_config(disp, encoder, config) >= 0) {
+            flag_map[encoder_t::DYNAMIC_RANGE] = true;
+          } else {
+            flag_map[encoder_t::DYNAMIC_RANGE] = false;
+          }
+        };
+
+        test_hdr_and_yuv444(encoder.hevc, 1);
+        test_hdr_and_yuv444(encoder.av1, 2);
+      }""",
+        "video.cpp resilient HDR probe preserving SDR hardware capabilities",
+    )
+
+    replace_exact(
+        v_path,
+        """    if (chosen_encoder == nullptr) {
+      const auto output_name {display_device::map_output_name(config::video.output_name)};
+      BOOST_LOG(fatal) << "Unable to find display or encoder during startup."sv;""",
+        """    if (previous_encoder != nullptr && !(previous_encoder->flags & SOFTWARE) &&
+        (chosen_encoder == nullptr || (chosen_encoder->flags & SOFTWARE))) {
+      BOOST_LOG(warning) << "FluxLink: encoder probe attempted to downgrade from hardware encoder ["sv
+                         << previous_encoder->name << "] to software; retrying hardware encoder once after display settles"sv;
+      std::this_thread::sleep_for(std::chrono::milliseconds(400));
+      if (validate_encoder(*previous_encoder, false)) {
+        adjust_encoder_constraints(previous_encoder);
+        chosen_encoder = previous_encoder;
+        BOOST_LOG(info) << "FluxLink: recovered hardware encoder ["sv << previous_encoder->name
+                        << "] after transient display change"sv;
+      }
+    }
+
+    if (chosen_encoder == nullptr) {
+      const auto output_name {display_device::map_output_name(config::video.output_name)};
+      BOOST_LOG(fatal) << "Unable to find display or encoder during startup."sv;""",
+        "video.cpp prevent silent hardware-to-software encoder downgrade",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("Usage: apply-patch.py <apollo-source-root>", file=sys.stderr)
@@ -1426,6 +1621,7 @@ def main() -> int:
         patch_fluxlink_b2_stream,
         patch_fluxlink_b2_display_and_input,
         patch_sudovda_inactive_activation,
+        patch_video_encoder_resilience,
         patch_nvhttp_pair_safety,
     ]
     for step in steps:
