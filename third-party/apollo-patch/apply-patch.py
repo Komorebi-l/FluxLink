@@ -1571,8 +1571,10 @@ def patch_video_encoder_resilience(root: Path) -> None:
         """    if (chosen_encoder == nullptr) {
       const auto output_name {display_device::map_output_name(config::video.output_name)};
       BOOST_LOG(fatal) << "Unable to find display or encoder during startup."sv;""",
-        """    if (previous_encoder != nullptr && !(previous_encoder->flags & SOFTWARE) &&
-        (chosen_encoder == nullptr || (chosen_encoder->flags & SOFTWARE))) {
+        """    if (previous_encoder != nullptr && previous_encoder != &software &&
+        !(previous_encoder->flags & ALWAYS_REPROBE) &&
+        (chosen_encoder == nullptr || chosen_encoder == &software ||
+         (chosen_encoder->flags & ALWAYS_REPROBE))) {
       BOOST_LOG(warning) << "FluxLink: encoder probe attempted to downgrade from hardware encoder ["sv
                          << previous_encoder->name << "] to software; retrying hardware encoder once after display settles"sv;
       std::this_thread::sleep_for(std::chrono::milliseconds(400));
