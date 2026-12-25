@@ -66,6 +66,7 @@ namespace fluxlink {
     last_rtt_ms_ = 0;
     first_fb_logged_ = false;
     last_cut_time_ = {};
+    session_start_time_ = now;
     last_idr_time_ = {};
     last_encode_time_ = {};
     last_log_time_ = {};
@@ -261,13 +262,22 @@ namespace fluxlink {
   }
 
   bool AbrController::should_allow_idr_request() {
+    return should_allow_idr_request_at(std::chrono::steady_clock::now());
+  }
+
+  bool AbrController::should_allow_idr_request_at(std::chrono::steady_clock::time_point now) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (disabled_) {
       return true;
     }
-    const auto now = std::chrono::steady_clock::now();
+    const bool in_startup_grace =
+        (session_start_time_.time_since_epoch().count() != 0
+         && now - session_start_time_ < std::chrono::seconds(5));
+    const auto min_interval = in_startup_grace
+                                ? std::chrono::milliseconds(100)
+                                : std::chrono::milliseconds(450);
     if (last_idr_time_.time_since_epoch().count() == 0
-        || now - last_idr_time_ >= std::chrono::milliseconds(450)) {
+        || now - last_idr_time_ >= min_interval) {
       last_idr_time_ = now;
       return true;
     }

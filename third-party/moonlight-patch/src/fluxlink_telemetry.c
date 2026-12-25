@@ -129,6 +129,7 @@ void flux_telemetry_on_fec_block(
     uint16_t total_parity,
     uint16_t recv_data,
     uint16_t recv_parity,
+    uint16_t observed_missing,
     bool unrecovered
 ) {
     ensure_init();
@@ -139,10 +140,24 @@ void flux_telemetry_on_fec_block(
     if (got > total) {
         got = total;
     }
-    g_tel.expected_packets += total;
-    g_tel.missing_packets += (total - got);
-    if (unrecovered && g_tel.unrecovered_frames < UINT16_MAX) {
-        g_tel.unrecovered_frames++;
+
+    if (unrecovered) {
+        /* Entire FEC block was abandoned when a newer block/frame arrived. */
+        g_tel.expected_packets += total;
+        g_tel.missing_packets += (total - got);
+        if (g_tel.unrecovered_frames < UINT16_MAX) {
+            g_tel.unrecovered_frames++;
+        }
+    } else {
+        /* Block completed/reconstructed early: trailing unarrived parity shards
+           are NOT lost. Use exact observed sequence gaps up to highest seqnum. */
+        uint32_t lost = (uint32_t)observed_missing;
+        uint32_t max_lost = total - got;
+        if (lost > max_lost) {
+            lost = max_lost;
+        }
+        g_tel.expected_packets += (got + lost);
+        g_tel.missing_packets += lost;
     }
 
     PltUnlockMutex(&g_tel.lock);

@@ -377,6 +377,7 @@ def patch_fluxlink_b1_rtp_queue(root: Path) -> None:
                         (uint16_t)queue->bufferParityPackets,
                         (uint16_t)queue->receivedDataPackets,
                         (uint16_t)queue->receivedParityPackets,
+                        (uint16_t)queue->missingPackets,
                         true
                     );
                     // Notify the host of the loss of this frame
@@ -395,6 +396,7 @@ def patch_fluxlink_b1_rtp_queue(root: Path) -> None:
                     (uint16_t)queue->bufferParityPackets,
                     (uint16_t)queue->receivedDataPackets,
                     (uint16_t)queue->receivedParityPackets,
+                    (uint16_t)queue->missingPackets,
                     true
                 );
                 Limelog("Unrecoverable frame %d: %d+%d=%d received < %d needed\\n",""",
@@ -426,6 +428,7 @@ def patch_fluxlink_b1_rtp_queue(root: Path) -> None:
                 (uint16_t)queue->bufferParityPackets,
                 (uint16_t)queue->receivedDataPackets,
                 (uint16_t)queue->receivedParityPackets,
+                (uint16_t)queue->missingPackets,
                 false
             );
             // Stage the complete FEC block for use once reassembly is complete

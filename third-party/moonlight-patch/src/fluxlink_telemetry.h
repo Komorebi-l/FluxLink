@@ -29,6 +29,7 @@ void flux_telemetry_on_fec_block(
     uint16_t total_parity,
     uint16_t recv_data,
     uint16_t recv_parity,
+    uint16_t observed_missing,
     bool unrecovered
 );
 

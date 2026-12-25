@@ -43,9 +43,11 @@ namespace fluxlink {
     uint32_t compute_frame_fec_pct(size_t data_shards, uint32_t fallback_pct) const;
 
     /**
-     * @brief Debounce IDR requests (450ms minimum interval) to stop IDR storms.
+     * @brief Debounce IDR requests (100ms during 5s startup grace, 450ms steady-state)
+     * to avoid stalling initial renderer recreation while still stopping IDR storms.
      */
     bool should_allow_idr_request();
+    bool should_allow_idr_request_at(std::chrono::steady_clock::time_point now);
 
     /**
      * @brief Smooth capture/encode frame pacing gate when FPS is throttled.
@@ -97,6 +99,7 @@ namespace fluxlink {
     uint32_t last_rtt_ms_ = 0;
     bool first_fb_logged_ = false;
 
+    std::chrono::steady_clock::time_point session_start_time_{};
     std::chrono::steady_clock::time_point last_cut_time_{};
     std::chrono::steady_clock::time_point last_idr_time_{};
     std::chrono::steady_clock::time_point last_encode_time_{};
