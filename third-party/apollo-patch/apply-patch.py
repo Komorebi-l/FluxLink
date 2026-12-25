@@ -1177,6 +1177,225 @@ def patch_nvhttp_pair_safety(root: Path) -> None:
     )
 
 
+def patch_sudovda_inactive_activation(root: Path) -> None:
+    vd_path = root / "src/platform/windows/virtual_display.cpp"
+    replace_exact(
+        vd_path,
+        "#include <thread>\n",
+        "#include <thread>\n#include <algorithm>\n#include <cwctype>\n",
+        "virtual_display.cpp add algorithm/cwctype includes",
+    )
+    replace_exact(
+        vd_path,
+        """std::wstring createVirtualDisplay(
+\tconst char* s_client_uid,
+\tconst char* s_client_name,
+\tuint32_t width,
+\tuint32_t height,
+\tuint32_t fps,
+\tconst GUID& guid
+) {
+\tif (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
+\t\treturn std::wstring();
+\t}
+
+\tVIRTUAL_DISPLAY_ADD_OUT output;
+\tif (!AddVirtualDisplay(SUDOVDA_DRIVER_HANDLE, width, height, fps, guid, s_client_name, s_client_uid, output)) {
+\t\tprintf("[SUDOVDA] Failed to add virtual display.\\n");
+\t\treturn std::wstring();
+\t}
+
+\tuint32_t retryInterval = 20;
+\twchar_t deviceName[CCHDEVICENAME]{};
+\twhile (!GetAddedDisplayName(output, deviceName)) {
+\t\tSleep(retryInterval);
+\t\tif (retryInterval > 320) {
+\t\t\tprintf("[SUDOVDA] Cannot get name for newly added virtual display!\\n");
+\t\t\treturn std::wstring();
+\t\t}
+\t\tretryInterval *= 2;
+\t}""",
+        """static bool containsWideCI(const wchar_t* haystack, const wchar_t* needle) {
+\tif (!haystack || !needle || !*needle) {
+\t\treturn false;
+\t}
+\tstd::wstring h(haystack);
+\tstd::wstring n(needle);
+\tstd::transform(h.begin(), h.end(), h.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
+\tstd::transform(n.begin(), n.end(), n.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
+\treturn h.find(n) != std::wstring::npos;
+}
+
+static bool activateInactiveSudoVdaPath(const char* s_client_name) {
+\tstd::wstring clientWide;
+\tif (s_client_name && *s_client_name) {
+\t\tint needed = MultiByteToWideChar(CP_UTF8, 0, s_client_name, -1, nullptr, 0);
+\t\tif (needed > 1) {
+\t\t\tclientWide.resize(needed - 1);
+\t\t\tMultiByteToWideChar(CP_UTF8, 0, s_client_name, -1, clientWide.data(), needed);
+\t\t}
+\t}
+
+\tUINT32 pathCount = 0;
+\tUINT32 modeCount = 0;
+\tstd::vector<DISPLAYCONFIG_PATH_INFO> paths;
+\tstd::vector<DISPLAYCONFIG_MODE_INFO> modes;
+\tbool queried = false;
+\tfor (int attempt = 0; attempt < 3; ++attempt) {
+\t\tif (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
+\t\t\treturn false;
+\t\t}
+\t\tpaths.assign(pathCount, {});
+\t\tmodes.assign(modeCount, {});
+\t\tLONG rc = QueryDisplayConfig(QDC_ALL_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr);
+\t\tif (rc == ERROR_INSUFFICIENT_BUFFER) {
+\t\t\tcontinue;
+\t\t}
+\t\tif (rc == ERROR_SUCCESS) {
+\t\t\tpaths.resize(pathCount);
+\t\t\tqueried = true;
+\t\t}
+\t\tbreak;
+\t}
+\tif (!queried) {
+\t\treturn false;
+\t}
+
+\tstd::vector<DISPLAYCONFIG_PATH_INFO> activePaths;
+\tbool foundInactive = false;
+\tbool matchedClientName = false;
+\tDISPLAYCONFIG_PATH_INFO candidate {};
+\tfor (const auto& path : paths) {
+\t\tif (path.flags & DISPLAYCONFIG_PATH_ACTIVE) {
+\t\t\tactivePaths.push_back(path);
+\t\t\tcontinue;
+\t\t}
+\t\tif (!path.targetInfo.targetAvailable) {
+\t\t\tcontinue;
+\t\t}
+\t\tDISPLAYCONFIG_TARGET_DEVICE_NAME target {};
+\t\ttarget.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+\t\ttarget.header.size = sizeof(target);
+\t\ttarget.header.adapterId = path.targetInfo.adapterId;
+\t\ttarget.header.id = path.targetInfo.id;
+\t\tif (DisplayConfigGetDeviceInfo(&target.header) != ERROR_SUCCESS) {
+\t\t\tcontinue;
+\t\t}
+\t\tif (containsWideCI(target.monitorDevicePath, L"SMKD1CE") || containsWideCI(target.monitorDevicePath, L"SUDOVDA")) {
+\t\t\tbool exact = !clientWide.empty() && _wcsicmp(target.monitorFriendlyDeviceName, clientWide.c_str()) == 0;
+\t\t\tif (!foundInactive || (exact && !matchedClientName)) {
+\t\t\t\tcandidate = path;
+\t\t\t\tfoundInactive = true;
+\t\t\t\tmatchedClientName = exact;
+\t\t\t}
+\t\t}
+\t}
+\tif (!foundInactive) {
+\t\treturn false;
+\t}
+
+\tauto sanitizePath = [](DISPLAYCONFIG_PATH_INFO p) {
+\t\tp.flags = DISPLAYCONFIG_PATH_ACTIVE;
+\t\tp.sourceInfo.modeInfoIdx = 0xFFFFFFFFu;
+\t\tp.targetInfo.modeInfoIdx = 0xFFFFFFFFu;
+\t\treturn p;
+\t};
+
+\tstd::vector<DISPLAYCONFIG_PATH_INFO> supplied;
+\tsupplied.reserve(activePaths.size() + 1);
+\tfor (const auto& p : activePaths) {
+\t\tsupplied.push_back(sanitizePath(p));
+\t}
+\tDISPLAYCONFIG_PATH_INFO vdaOnly = sanitizePath(candidate);
+\tsupplied.push_back(vdaOnly);
+
+\tLONG rc = SetDisplayConfig(
+\t\tstatic_cast<UINT32>(supplied.size()),
+\t\tsupplied.data(),
+\t\t0,
+\t\tnullptr,
+\t\tSDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+\t);
+\tif (rc != ERROR_SUCCESS) {
+\t\trc = SetDisplayConfig(
+\t\t\t1,
+\t\t\t&vdaOnly,
+\t\t\t0,
+\t\t\tnullptr,
+\t\t\tSDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES
+\t\t);
+\t}
+\tprintf("[SUDOVDA] FluxLink activateInactiveSudoVdaPath rc=%ld\\n", rc);
+\treturn rc == ERROR_SUCCESS;
+}
+
+std::wstring createVirtualDisplay(
+\tconst char* s_client_uid,
+\tconst char* s_client_name,
+\tuint32_t width,
+\tuint32_t height,
+\tuint32_t fps,
+\tconst GUID& guid
+) {
+\tif (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
+\t\treturn std::wstring();
+\t}
+
+\tVIRTUAL_DISPLAY_ADD_OUT output;
+\tif (!AddVirtualDisplay(SUDOVDA_DRIVER_HANDLE, width, height, fps, guid, s_client_name, s_client_uid, output)) {
+\t\tprintf("[SUDOVDA] Failed to add virtual display.\\n");
+\t\treturn std::wstring();
+\t}
+
+\tuint32_t retryInterval = 20;
+\tbool triedActivate = false;
+\twchar_t deviceName[CCHDEVICENAME]{};
+\twhile (!GetAddedDisplayName(output, deviceName)) {
+\t\tif (retryInterval >= 80 && !triedActivate) {
+\t\t\ttriedActivate = true;
+\t\t\tactivateInactiveSudoVdaPath(s_client_name);
+\t\t}
+\t\tSleep(retryInterval);
+\t\tif (retryInterval > 320) {
+\t\t\tprintf("[SUDOVDA] Cannot get name for newly added virtual display!\\n");
+\t\t\treturn std::wstring();
+\t\t}
+\t\tretryInterval *= 2;
+\t}""",
+        "virtual_display.cpp activate inactive SudoVDA path",
+    )
+
+    proc_path = root / "src/process.cpp"
+    replace_exact(
+        proc_path,
+        """        } else {
+          BOOST_LOG(warning) << "Virtual Display creation failed, or cannot get created display name in time!";
+        }""",
+        """        } else {
+          std::string recovered_id;
+          const auto devices = display_device::enumerate_devices();
+          for (const auto &dev : devices) {
+            if (dev.m_edid && dev.m_edid->m_manufacturer_id == "SMK" && dev.m_edid->m_product_code == "D1CE") {
+              if (recovered_id.empty() || dev.m_friendly_name == device_name) {
+                recovered_id = dev.m_device_id;
+                if (dev.m_friendly_name == device_name) {
+                  break;
+                }
+              }
+            }
+          }
+          if (!recovered_id.empty()) {
+            BOOST_LOG(info) << "FluxLink: recovered inactive SudoVDA device_id " << recovered_id << " (" << device_name << ")";
+            config::video.output_name = recovered_id;
+            this->virtual_display = true;
+          } else {
+            BOOST_LOG(warning) << "Virtual Display creation failed, or cannot get created display name in time!";
+          }
+        }""",
+        "process.cpp recover inactive SudoVDA device_id",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("Usage: apply-patch.py <apollo-source-root>", file=sys.stderr)
@@ -1206,6 +1425,7 @@ def main() -> int:
         patch_fluxlink_b1_stream,
         patch_fluxlink_b2_stream,
         patch_fluxlink_b2_display_and_input,
+        patch_sudovda_inactive_activation,
         patch_nvhttp_pair_safety,
     ]
     for step in steps:
