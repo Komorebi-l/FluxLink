@@ -42,6 +42,7 @@ public:
 
   bool is_supported() const;
   bool is_local_cursor_active() const;
+  bool is_session_local_cursor_enabled() const;
 
   void on_hello(bool proto_v2_ok);
   void on_session_stop();
@@ -113,9 +114,13 @@ private:
 #ifdef _WIN32
   HCURSOR last_hcursor_ = nullptr;
   std::chrono::steady_clock::time_point last_wgc_poll_tp_ {};
-  bool sw_cursor_fallback_ = false;
+  std::atomic<bool> sw_cursor_fallback_ {false};
   std::chrono::steady_clock::time_point last_dxgi_hw_cursor_tp_ {};
   std::chrono::steady_clock::time_point last_sw_check_tp_ {};
+  bool has_last_dxgi_screen_pos_ = false;
+  int last_dxgi_screen_x_ = 0;
+  int last_dxgi_screen_y_ = 0;
+  uint8_t sw_cursor_confirm_hits_ = 0;
 #endif
 };
 
