@@ -1653,7 +1653,7 @@ def patch_headless_persistent_vda(root: Path) -> None:
     replace_exact(
         proc_path,
         "#include <filesystem>\n",
-        "#include <algorithm>\n#include <cctype>\n#include <cstring>\n#include <cwctype>\n#include <filesystem>\n#include <fstream>\n",
+        "#include <algorithm>\n#include <cctype>\n#include <cstring>\n#include <cwctype>\n#include <filesystem>\n#include <fstream>\n#include <vector>\n",
         "process.cpp add headers for persistent headless VDA",
     )
     replace_exact(
@@ -1688,6 +1688,12 @@ def patch_headless_persistent_vda(root: Path) -> None:
     0x4C53u,
     { 0x56u, 0x44u, 0x41u, 0x30u, 0x30u, 0x30u, 0x30u, 0x31u }
   };
+  static const GUID kFluxLinkThirdPartyVdaGuid = {
+    0x464C5558u,
+    0x3350u,
+    0x5644u,
+    { 0x41u, 0x43u, 0x4Fu, 0x45u, 0x58u, 0x49u, 0x53u, 0x54u }
+  };
   static bool g_persistent_vda_active = false;
 
   static bool fluxlink_headless_vda_enabled() {
@@ -1718,49 +1724,158 @@ def patch_headless_persistent_vda(root: Path) -> None:
     return true;
   }
 
-  static bool fluxlink_is_sudovda_device(const DISPLAY_DEVICEW& dd) {
-    std::wstring s(dd.DeviceString);
-    std::wstring id(dd.DeviceID);
-    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
-    std::transform(id.begin(), id.end(), id.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
-    return s.find(L"SUDOMAKER") != std::wstring::npos
-           || s.find(L"SUDOVDA") != std::wstring::npos
-           || id.find(L"SUDOVDA") != std::wstring::npos
-           || id.find(L"SMKD1CE") != std::wstring::npos;
+  static bool fluxlink_contains_wide_ci(const std::wstring& hay, const wchar_t* needle) {
+    if (!needle || !*needle) {
+      return false;
+    }
+    std::wstring h = hay;
+    std::wstring n(needle);
+    std::transform(h.begin(), h.end(), h.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
+    std::transform(n.begin(), n.end(), n.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
+    return h.find(n) != std::wstring::npos;
   }
 
-  static bool fluxlink_has_active_physical_monitor() {
-    for (DWORD i = 0; i < 128; ++i) {
-      DISPLAY_DEVICEW dd {};
-      dd.cb = sizeof(dd);
-      if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) {
-        break;
+  static std::vector<DISPLAYCONFIG_PATH_INFO> fluxlink_query_active_paths() {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      UINT32 path_count = 0;
+      UINT32 mode_count = 0;
+      if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) {
+        return {};
       }
-      if ((dd.StateFlags & DISPLAY_DEVICE_ACTIVE) == 0) {
+      if (path_count == 0) {
+        return {};
+      }
+      paths.assign(path_count, {});
+      modes.assign(mode_count > 0 ? mode_count : 1, {});
+      LONG rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr);
+      if (rc == ERROR_INSUFFICIENT_BUFFER) {
         continue;
       }
-      if ((dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0) {
-        continue;
+      if (rc == ERROR_SUCCESS) {
+        paths.resize(path_count);
+        return paths;
       }
-      if (!fluxlink_is_sudovda_device(dd)) {
+      return {};
+    }
+    return {};
+  }
+
+  static std::wstring fluxlink_path_gdi_name(const DISPLAYCONFIG_PATH_INFO& path) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME src {};
+    src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    src.header.size = sizeof(src);
+    src.header.adapterId = path.sourceInfo.adapterId;
+    src.header.id = path.sourceInfo.id;
+    if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS) {
+      return std::wstring();
+    }
+    std::wstring name(src.viewGdiDeviceName);
+    if (name.empty()) {
+      return std::wstring();
+    }
+    DEVMODEW dm {};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(name.c_str(), ENUM_CURRENT_SETTINGS, &dm) || dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0) {
+      return std::wstring();
+    }
+    return name;
+  }
+
+  static bool fluxlink_is_sudovda_path(const DISPLAYCONFIG_PATH_INFO& path) {
+    DISPLAYCONFIG_TARGET_DEVICE_NAME target {};
+    target.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    target.header.size = sizeof(target);
+    target.header.adapterId = path.targetInfo.adapterId;
+    target.header.id = path.targetInfo.id;
+    if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS) {
+      std::wstring dev_path(target.monitorDevicePath);
+      if (fluxlink_contains_wide_ci(dev_path, L"SMKD1CE")
+          || fluxlink_contains_wide_ci(dev_path, L"SUDOVDA")
+          || fluxlink_contains_wide_ci(dev_path, L"SUDOMAKER")) {
+        return true;
+      }
+    }
+    DISPLAYCONFIG_ADAPTER_NAME adapter {};
+    adapter.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+    adapter.header.size = sizeof(adapter);
+    adapter.header.adapterId = path.targetInfo.adapterId;
+    if (DisplayConfigGetDeviceInfo(&adapter.header) == ERROR_SUCCESS) {
+      std::wstring adapter_path(adapter.adapterDevicePath);
+      if (fluxlink_contains_wide_ci(adapter_path, L"SUDOVDA")
+          || fluxlink_contains_wide_ci(adapter_path, L"SUDOMAKER")) {
         return true;
       }
     }
     return false;
   }
 
-  static std::wstring fluxlink_find_active_sudovda_name() {
-    for (DWORD i = 0; i < 128; ++i) {
-      DISPLAY_DEVICEW dd {};
-      dd.cb = sizeof(dd);
-      if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) {
-        break;
+  static bool fluxlink_is_virtual_adapter_path(const DISPLAYCONFIG_PATH_INFO& path) {
+    if (fluxlink_is_sudovda_path(path)) {
+      return true;
+    }
+    DISPLAYCONFIG_ADAPTER_NAME adapter {};
+    adapter.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+    adapter.header.size = sizeof(adapter);
+    adapter.header.adapterId = path.targetInfo.adapterId;
+    if (DisplayConfigGetDeviceInfo(&adapter.header) == ERROR_SUCCESS) {
+      std::wstring adapter_path(adapter.adapterDevicePath);
+      if (fluxlink_contains_wide_ci(adapter_path, L"ROOT#")
+          || fluxlink_contains_wide_ci(adapter_path, L"SWD#")
+          || fluxlink_contains_wide_ci(adapter_path, L"GAMEVIEWER")
+          || fluxlink_contains_wide_ci(adapter_path, L"ORAY")
+          || fluxlink_contains_wide_ci(adapter_path, L"PARSEC")
+          || fluxlink_contains_wide_ci(adapter_path, L"VIRTUAL")) {
+        return true;
       }
-      if ((dd.StateFlags & DISPLAY_DEVICE_ACTIVE) == 0) {
+    }
+    return false;
+  }
+
+  static bool fluxlink_display_matches_resolution(const std::wstring& dev_name, uint32_t w, uint32_t h) {
+    if (dev_name.empty()) {
+      return false;
+    }
+    DEVMODEW dm {};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(dev_name.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+      return false;
+    }
+    return dm.dmPelsWidth == w && dm.dmPelsHeight == h;
+  }
+
+  static bool fluxlink_has_active_physical_monitor() {
+    for (const auto& p : fluxlink_query_active_paths()) {
+      auto name = fluxlink_path_gdi_name(p);
+      if (!name.empty() && !fluxlink_is_virtual_adapter_path(p)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static std::wstring fluxlink_find_active_third_party_vda_name() {
+    for (const auto& p : fluxlink_query_active_paths()) {
+      if (fluxlink_is_sudovda_path(p) || !fluxlink_is_virtual_adapter_path(p)) {
         continue;
       }
-      if (fluxlink_is_sudovda_device(dd)) {
-        return std::wstring(dd.DeviceName);
+      auto name = fluxlink_path_gdi_name(p);
+      if (!name.empty()) {
+        return name;
+      }
+    }
+    return std::wstring();
+  }
+
+  static std::wstring fluxlink_find_active_sudovda_name() {
+    for (const auto& p : fluxlink_query_active_paths()) {
+      if (!fluxlink_is_sudovda_path(p)) {
+        continue;
+      }
+      auto name = fluxlink_path_gdi_name(p);
+      if (!name.empty()) {
+        return name;
       }
     }
     return std::wstring();
@@ -1770,11 +1885,11 @@ def patch_headless_persistent_vda(root: Path) -> None:
     if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
       return;
     }
-    if (!fluxlink_headless_vda_enabled() || fluxlink_has_active_physical_monitor()) {
+    if (!fluxlink_headless_vda_enabled() || fluxlink_has_active_physical_monitor() || !fluxlink_find_active_third_party_vda_name().empty()) {
       if (g_persistent_vda_active) {
         VDISPLAY::removeVirtualDisplay(kFluxLinkHeadlessGuid);
         g_persistent_vda_active = false;
-        BOOST_LOG(info) << "FluxLink: detached persistent headless virtual display (physical display or policy off)";
+        BOOST_LOG(info) << "FluxLink: detached persistent headless virtual display (physical/third-party display or policy off)";
       }
       return;
     }
@@ -1839,30 +1954,70 @@ def patch_headless_persistent_vda(root: Path) -> None:
           target_fps *= 2;
         }
 
-        if (g_persistent_vda_active && fluxlink_has_active_physical_monitor()) {
-          VDISPLAY::removeVirtualDisplay(kFluxLinkHeadlessGuid);
-          g_persistent_vda_active = false;
-        }
-
+        const bool has_physical = fluxlink_has_active_physical_monitor();
         std::wstring vdisplayName;
-        if (fluxlink_headless_vda_enabled() && !fluxlink_has_active_physical_monitor()) {
-          memcpy(&launch_session->display_guid, &kFluxLinkHeadlessGuid, sizeof(GUID));
-          vdisplayName = fluxlink_find_active_sudovda_name();
-          if (!vdisplayName.empty()) {
-            g_persistent_vda_active = true;
-            BOOST_LOG(info) << "FluxLink: reusing persistent headless virtual display " << vdisplayName;
+        if (!has_physical) {
+          auto third_party_vda = fluxlink_find_active_third_party_vda_name();
+          if (!third_party_vda.empty()) {
+            if (g_persistent_vda_active) {
+              VDISPLAY::removeVirtualDisplay(kFluxLinkHeadlessGuid);
+              g_persistent_vda_active = false;
+            }
+            memcpy(&launch_session->display_guid, &kFluxLinkThirdPartyVdaGuid, sizeof(GUID));
+            vdisplayName = third_party_vda;
+            BOOST_LOG(info) << "FluxLink: reusing active third-party virtual display " << vdisplayName << " (coexist mode)";
+          } else if (fluxlink_headless_vda_enabled()) {
+            memcpy(&launch_session->display_guid, &kFluxLinkHeadlessGuid, sizeof(GUID));
+            if (g_persistent_vda_active) {
+              vdisplayName = fluxlink_find_active_sudovda_name();
+            }
+            if (!vdisplayName.empty()) {
+              BOOST_LOG(info) << "FluxLink: reusing persistent headless virtual display " << vdisplayName;
+              if (render_width > 0 && render_height > 0 && !fluxlink_display_matches_resolution(vdisplayName, render_width, render_height)) {
+                VDISPLAY::changeDisplaySettings(vdisplayName.c_str(), render_width, render_height, target_fps);
+                if (!fluxlink_display_matches_resolution(vdisplayName, render_width, render_height)) {
+                  BOOST_LOG(info) << "FluxLink: recreating persistent headless virtual display for " << render_width << "x" << render_height;
+                  VDISPLAY::removeVirtualDisplay(kFluxLinkHeadlessGuid);
+                  std::this_thread::sleep_for(300ms);
+                  vdisplayName = VDISPLAY::createVirtualDisplay(
+                    "fluxlink-headless-vda",
+                    "FluxLink-Headless",
+                    render_width,
+                    render_height,
+                    target_fps,
+                    kFluxLinkHeadlessGuid
+                  );
+                }
+              }
+              g_persistent_vda_active = !vdisplayName.empty();
+            } else {
+              g_persistent_vda_active = false;
+              vdisplayName = VDISPLAY::createVirtualDisplay(
+                "fluxlink-headless-vda",
+                "FluxLink-Headless",
+                render_width,
+                render_height,
+                target_fps,
+                kFluxLinkHeadlessGuid
+              );
+              g_persistent_vda_active = !vdisplayName.empty();
+            }
           } else {
+            memcpy(&launch_session->display_guid, &device_uuid, sizeof(GUID));
             vdisplayName = VDISPLAY::createVirtualDisplay(
-              "fluxlink-headless-vda",
-              "FluxLink-Headless",
+              device_uuid_str.c_str(),
+              device_name.c_str(),
               render_width,
               render_height,
               target_fps,
-              kFluxLinkHeadlessGuid
+              launch_session->display_guid
             );
-            g_persistent_vda_active = !vdisplayName.empty();
           }
         } else {
+          if (g_persistent_vda_active) {
+            VDISPLAY::removeVirtualDisplay(kFluxLinkHeadlessGuid);
+            g_persistent_vda_active = false;
+          }
           memcpy(&launch_session->display_guid, &device_uuid, sizeof(GUID));
           vdisplayName = VDISPLAY::createVirtualDisplay(
             device_uuid_str.c_str(),
@@ -1890,9 +2045,12 @@ def patch_headless_persistent_vda(root: Path) -> None:
     }""",
         """    bool used_virtual_display = vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK && _launch_session && _launch_session->virtual_display;
     if (used_virtual_display) {
+      bool is_third_party_guid = std::memcmp(&_launch_session->display_guid, &kFluxLinkThirdPartyVdaGuid, sizeof(GUID)) == 0;
       bool is_persistent_guid = std::memcmp(&_launch_session->display_guid, &kFluxLinkHeadlessGuid, sizeof(GUID)) == 0;
-      bool keep_persistent = g_persistent_vda_active && is_persistent_guid && fluxlink_headless_vda_enabled() && !fluxlink_has_active_physical_monitor();
-      if (keep_persistent) {
+      bool keep_persistent = g_persistent_vda_active && is_persistent_guid && fluxlink_headless_vda_enabled() && !fluxlink_has_active_physical_monitor() && !fluxlink_find_active_sudovda_name().empty();
+      if (is_third_party_guid) {
+        BOOST_LOG(info) << "FluxLink: leaving coexisting third-party virtual display untouched";
+      } else if (keep_persistent) {
         BOOST_LOG(info) << "FluxLink: keeping persistent headless virtual display alive";
       } else {
         if (VDISPLAY::removeVirtualDisplay(_launch_session->display_guid)) {
