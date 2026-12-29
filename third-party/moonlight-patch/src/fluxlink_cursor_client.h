@@ -95,6 +95,7 @@ private:
     void pushWakeEvent();
 
     float computeCursorScale() const;
+    bool isInGeomGrace() const;
     SDL_Cursor* buildScaledCursor(const CacheEntry& entry, float scale) const;
     SDL_Cursor* getOrBuildCursor(uint64_t hash);
     void touchLru(uint64_t hash);
@@ -125,6 +126,7 @@ private:
     int m_WarpGuardX = 0;
     int m_WarpGuardY = 0;
     Uint64 m_WarpGuardUntilMs = 0;
+    Uint64 m_GeomGraceUntilMs = 0;
 
     // 64-entry LRU cache (SDL main thread only)
     std::list<uint64_t> m_Lru;

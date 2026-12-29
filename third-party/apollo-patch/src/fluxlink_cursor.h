@@ -50,6 +50,7 @@ public:
 
   void note_client_mouse_input(float x, float y, int width, int height);
   void note_client_relative_input();
+  void note_resume_from_idle();
 
 #ifdef _WIN32
   void on_dxgi_shape(const uint8_t *data, size_t size, const DXGI_OUTDUPL_POINTER_SHAPE_INFO &info, bool visible);
@@ -117,6 +118,7 @@ private:
   std::atomic<bool> sw_cursor_fallback_ {false};
   std::chrono::steady_clock::time_point last_dxgi_hw_cursor_tp_ {};
   std::chrono::steady_clock::time_point last_sw_check_tp_ {};
+  std::chrono::steady_clock::time_point sw_cursor_grace_until_tp_ {};
   bool has_last_dxgi_screen_pos_ = false;
   int last_dxgi_screen_x_ = 0;
   int last_dxgi_screen_y_ = 0;

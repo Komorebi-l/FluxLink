@@ -3,6 +3,7 @@
  * @brief Zero-reconnect closed-loop ABR & budget-coupled dynamic FEC implementation.
  */
 #include "fluxlink_abr.h"
+#include "fluxlink_cursor.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -132,13 +133,18 @@ namespace fluxlink {
       return;
     } else if (minimized_) {
       minimized_ = false;
-      target_total_kbps_ = std::clamp<uint32_t>(pre_min_total_kbps_, 1500u, ceiling_kbps_);
+      const uint32_t restored = std::clamp<uint32_t>(pre_min_total_kbps_, 1500u, ceiling_kbps_);
+      // Slow Start on resume from minimized power-save mode to avoid overflowing a cold TCP window.
+      target_total_kbps_ = std::min<uint32_t>(restored, 12000u);
       target_fps_ = std::clamp<uint32_t>(pre_min_fps_, 15u, ceiling_fps_);
+      clean_ticks_ = 0;
+      queue_rise_streak_ = 0;
       recompute_video_bitrate_locked();
       pending_reconfig_ = true;
       pending_vbv_pct_ = kBaseVbvIncreasePct;
-      BOOST_LOG(info) << "FluxLink ABR: restored from minimized mode -> total="
-                      << target_total_kbps_ << "kbps fps=" << target_fps_;
+      CursorSync::instance().note_resume_from_idle();
+      BOOST_LOG(info) << "FluxLink ABR: slow-start resume from minimized mode -> total="
+                      << target_total_kbps_ << "kbps (ceiling_prev=" << restored << "kbps) fps=" << target_fps_;
     }
 
     const auto now = std::chrono::steady_clock::now();

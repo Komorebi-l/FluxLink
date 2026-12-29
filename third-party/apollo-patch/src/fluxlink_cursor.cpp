@@ -246,6 +246,7 @@ void CursorSync::on_hello(bool proto_v2_ok) {
   sw_cursor_fallback_.store(false, std::memory_order_release);
   last_dxgi_hw_cursor_tp_ = {};
   last_sw_check_tp_ = {};
+  sw_cursor_grace_until_tp_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
   has_last_dxgi_screen_pos_ = false;
   sw_cursor_confirm_hits_ = 0;
 #endif
@@ -266,6 +267,7 @@ void CursorSync::on_session_stop() {
   sw_cursor_fallback_.store(false, std::memory_order_release);
   last_dxgi_hw_cursor_tp_ = {};
   last_sw_check_tp_ = {};
+  sw_cursor_grace_until_tp_ = {};
   has_last_dxgi_screen_pos_ = false;
   sw_cursor_confirm_hits_ = 0;
 #endif
@@ -285,6 +287,7 @@ void CursorSync::set_client_local_cursor(bool enabled) {
     sw_cursor_fallback_.store(false, std::memory_order_release);
     last_dxgi_hw_cursor_tp_ = {};
     last_sw_check_tp_ = {};
+    sw_cursor_grace_until_tp_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
     has_last_dxgi_screen_pos_ = false;
     sw_cursor_confirm_hits_ = 0;
 #endif
@@ -297,18 +300,42 @@ void CursorSync::set_client_local_cursor(bool enabled) {
   }
 }
 
+void CursorSync::note_resume_from_idle() {
+  std::lock_guard<std::mutex> lock(mutex_);
+#ifdef _WIN32
+  sw_cursor_grace_until_tp_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1800);
+  sw_cursor_confirm_hits_ = 0;
+#endif
+}
+
 void CursorSync::note_client_mouse_input(float x, float y, int width, int height) {
   (void) x;
   (void) y;
   (void) width;
   (void) height;
+  const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(mutex_);
-  last_client_input_tp_ = std::chrono::steady_clock::now();
+#ifdef _WIN32
+  if (last_client_input_tp_.time_since_epoch().count() != 0 &&
+      (now - last_client_input_tp_) >= std::chrono::seconds(5)) {
+    sw_cursor_grace_until_tp_ = now + std::chrono::milliseconds(1800);
+    sw_cursor_confirm_hits_ = 0;
+  }
+#endif
+  last_client_input_tp_ = now;
 }
 
 void CursorSync::note_client_relative_input() {
+  const auto now = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(mutex_);
-  last_client_input_tp_ = std::chrono::steady_clock::now();
+#ifdef _WIN32
+  if (last_client_input_tp_.time_since_epoch().count() != 0 &&
+      (now - last_client_input_tp_) >= std::chrono::seconds(5)) {
+    sw_cursor_grace_until_tp_ = now + std::chrono::milliseconds(1800);
+    sw_cursor_confirm_hits_ = 0;
+  }
+#endif
+  last_client_input_tp_ = now;
 }
 
 void CursorSync::enqueue_locked(uint16_t ptype, std::vector<uint8_t> body) {
@@ -650,6 +677,10 @@ void CursorSync::on_dxgi_frame(int offset_x,
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (sw_cursor_fallback_.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (sw_cursor_grace_until_tp_.time_since_epoch().count() != 0 && now < sw_cursor_grace_until_tp_) {
+      sw_cursor_confirm_hits_ = 0;
       return;
     }
     if (last_sw_check_tp_.time_since_epoch().count() != 0 && (now - last_sw_check_tp_) < kSwCursorCheckInterval) {

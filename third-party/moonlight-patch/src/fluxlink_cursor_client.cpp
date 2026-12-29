@@ -31,6 +31,7 @@ namespace {
 
 constexpr size_t kMaxPendingEvents = 64;
 constexpr Uint64 kWarpEchoWindowMs = 25;
+constexpr Uint64 kGeomCursorGraceMs = 1500;
 
 Uint64 fluxCursorTicksMs() {
 #if SDL_VERSION_ATLEAST(2, 0, 18)
@@ -158,6 +159,7 @@ void FluxLinkCursorClient::attachWindow(SDL_Window* window, int streamWidth, int
     m_CurrentHash = 0;
     m_LastScale = computeCursorScale();
     m_HasWarpGuard = false;
+    m_GeomGraceUntilMs = fluxCursorTicksMs() + kGeomCursorGraceMs;
     m_LocalCursorActive.store(false, std::memory_order_release);
 
     if (!m_Window) {
@@ -193,6 +195,7 @@ void FluxLinkCursorClient::detachWindow() {
     m_HostSupportsLocalCursor = false;
     m_CurrentHash = 0;
     m_HasWarpGuard = false;
+    m_GeomGraceUntilMs = 0;
     m_Window = nullptr;
 
     clearCache();
@@ -247,13 +250,17 @@ bool FluxLinkCursorClient::handleWin32SetCursor() {
     if (!isLocalCursorActive() || !m_InVideoRegion || !m_Window) {
         return false;
     }
-    if (!m_HostCursorVisible) {
+    if (!m_HostCursorVisible && !isInGeomGrace()) {
         ::SetCursor(nullptr);
         return true;
     }
     SDL_Cursor* cur = getOrBuildCursor(m_CurrentHash);
     if (cur) {
         SDL_SetCursor(cur);
+        return true;
+    }
+    if (!m_HostCursorVisible && isInGeomGrace()) {
+        SDL_SetCursor(SDL_GetDefaultCursor());
         return true;
     }
     return false;
@@ -333,6 +340,10 @@ void FluxLinkCursorClient::onCursorWarpCb(uint16_t normX, uint16_t normY, uint32
     ev.normY = normY;
     ev.seq = seq;
     instance().enqueueEvent(std::move(ev));
+}
+
+bool FluxLinkCursorClient::isInGeomGrace() const {
+    return m_GeomGraceUntilMs != 0 && fluxCursorTicksMs() < m_GeomGraceUntilMs;
 }
 
 float FluxLinkCursorClient::computeCursorScale() const {
@@ -460,7 +471,7 @@ void FluxLinkCursorClient::applyCursorToSdl(bool inVideoRegion) {
         return;
     }
 
-    if (!m_HostCursorVisible) {
+    if (!m_HostCursorVisible && !isInGeomGrace()) {
         SDL_ShowCursor(SDL_DISABLE);
 #ifdef Q_OS_WIN32
         ::SetCursor(nullptr);
@@ -607,6 +618,7 @@ void FluxLinkCursorClient::syncMode(bool absoluteMode, bool captureActive, bool 
 }
 
 void FluxLinkCursorClient::onWindowGeometryChanged() {
+    m_GeomGraceUntilMs = fluxCursorTicksMs() + kGeomCursorGraceMs;
     const float nextScale = computeCursorScale();
     if (std::fabs(nextScale - m_LastScale) > 0.12f) {
         m_LastScale = nextScale;

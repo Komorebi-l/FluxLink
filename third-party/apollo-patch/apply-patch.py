@@ -1593,6 +1593,350 @@ def patch_video_encoder_resilience(root: Path) -> None:
     )
 
 
+def patch_headless_persistent_vda(root: Path) -> None:
+    vd_path = root / "src/platform/windows/virtual_display.cpp"
+    replace_exact(
+        vd_path,
+        """\t\tif (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
+\t\t\tif (retryInterval > 320) {
+\t\t\t\tprintf("[SUDOVDA] Open device failed!\\n");
+\t\t\t\treturn DRIVER_STATUS::FAILED;
+\t\t\t}""",
+        """\t\tif (SUDOVDA_DRIVER_HANDLE == INVALID_HANDLE_VALUE) {
+\t\t\tif (retryInterval > 160) {
+\t\t\t\tprintf("[SUDOVDA] Open device failed!\\n");
+\t\t\t\treturn DRIVER_STATUS::FAILED;
+\t\t\t}""",
+        "virtual_display.cpp fail faster when driver handle unavailable",
+    )
+    replace_exact(
+        vd_path,
+        """\t\t\t\tif (!PingDriver(SUDOVDA_DRIVER_HANDLE)) {
+\t\t\t\t\tfail_count += 1;
+\t\t\t\t\tif (fail_count > 3) {
+\t\t\t\t\t\tfailCb();
+\t\t\t\t\t\treturn;
+\t\t\t\t\t}
+\t\t\t\t};""",
+        """\t\t\t\tif (!PingDriver(SUDOVDA_DRIVER_HANDLE)) {
+\t\t\t\t\tfail_count += 1;
+\t\t\t\t\tif (fail_count > 3) {
+\t\t\t\t\t\tfailCb();
+\t\t\t\t\t\treturn;
+\t\t\t\t\t}
+\t\t\t\t} else {
+\t\t\t\t\tfail_count = 0;
+\t\t\t\t}""",
+        "virtual_display.cpp reset watchdog fail_count on healthy ping",
+    )
+
+    ph_path = root / "src/process.h"
+    replace_exact(
+        ph_path,
+        "  extern proc_t proc;\n",
+        "  bool is_vdisplay_ready();\n  extern proc_t proc;\n",
+        "process.h declare is_vdisplay_ready()",
+    )
+
+    nvh_path = root / "src/nvhttp.cpp"
+    replace_exact(
+        nvh_path,
+        '    tree.put("root.MaxLumaPixelsHEVC", video::active_hevc_mode > 1 ? "1869449984" : "0");\n',
+        '    tree.put("root.MaxLumaPixelsHEVC", video::active_hevc_mode > 1 ? "1869449984" : "0");\n'
+        '    tree.put("root.FluxLinkSudoVdaReady", proc::is_vdisplay_ready() ? "1" : "0");\n',
+        "nvhttp.cpp expose FluxLinkSudoVdaReady in /serverinfo",
+    )
+
+    proc_path = root / "src/process.cpp"
+    replace_exact(
+        proc_path,
+        "#include <filesystem>\n",
+        "#include <algorithm>\n#include <cctype>\n#include <cstring>\n#include <cwctype>\n#include <filesystem>\n#include <fstream>\n",
+        "process.cpp add headers for persistent headless VDA",
+    )
+    replace_exact(
+        proc_path,
+        """  void initVDisplayDriver() {
+    vDisplayDriverStatus = VDISPLAY::openVDisplayDevice();
+    if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+      if (!VDISPLAY::startPingThread(onVDisplayWatchdogFailed)) {
+        onVDisplayWatchdogFailed();
+        return;
+      }
+    }
+  }
+#endif""",
+        """  void initVDisplayDriver() {
+    vDisplayDriverStatus = VDISPLAY::openVDisplayDevice();
+    if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+      if (!VDISPLAY::startPingThread(onVDisplayWatchdogFailed)) {
+        onVDisplayWatchdogFailed();
+        return;
+      }
+    }
+  }
+
+  bool is_vdisplay_ready() {
+    return vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK;
+  }
+
+  static const GUID kFluxLinkHeadlessGuid = {
+    0x464C5558u,
+    0x4844u,
+    0x4C53u,
+    { 0x56u, 0x44u, 0x41u, 0x30u, 0x30u, 0x30u, 0x30u, 0x31u }
+  };
+  static bool g_persistent_vda_active = false;
+
+  static bool fluxlink_headless_vda_enabled() {
+    std::ifstream ifs(config::sunshine.config_file);
+    if (!ifs.is_open()) {
+      return true;
+    }
+    std::string line;
+    while (std::getline(ifs, line)) {
+      auto eq = line.find('=');
+      if (eq == std::string::npos) {
+        continue;
+      }
+      auto trim = [](std::string s) {
+        auto is_ws = [](unsigned char c) { return c == ' ' || c == '\\t' || c == '\\r' || c == '\\n'; };
+        while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && is_ws(static_cast<unsigned char>(s.back()))) s.pop_back();
+        return s;
+      };
+      std::string k = trim(line.substr(0, eq));
+      std::string v = trim(line.substr(eq + 1));
+      std::transform(k.begin(), k.end(), k.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (k == "fluxlink_headless_vda") {
+        return v != "off";
+      }
+    }
+    return true;
+  }
+
+  static bool fluxlink_is_sudovda_device(const DISPLAY_DEVICEW& dd) {
+    std::wstring s(dd.DeviceString);
+    std::wstring id(dd.DeviceID);
+    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
+    std::transform(id.begin(), id.end(), id.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
+    return s.find(L"SUDOMAKER") != std::wstring::npos
+           || s.find(L"SUDOVDA") != std::wstring::npos
+           || id.find(L"SUDOVDA") != std::wstring::npos
+           || id.find(L"SMKD1CE") != std::wstring::npos;
+  }
+
+  static bool fluxlink_has_active_physical_monitor() {
+    for (DWORD i = 0; i < 128; ++i) {
+      DISPLAY_DEVICEW dd {};
+      dd.cb = sizeof(dd);
+      if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) {
+        break;
+      }
+      if ((dd.StateFlags & DISPLAY_DEVICE_ACTIVE) == 0) {
+        continue;
+      }
+      if ((dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0) {
+        continue;
+      }
+      if (!fluxlink_is_sudovda_device(dd)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static std::wstring fluxlink_find_active_sudovda_name() {
+    for (DWORD i = 0; i < 128; ++i) {
+      DISPLAY_DEVICEW dd {};
+      dd.cb = sizeof(dd);
+      if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) {
+        break;
+      }
+      if ((dd.StateFlags & DISPLAY_DEVICE_ACTIVE) == 0) {
+        continue;
+      }
+      if (fluxlink_is_sudovda_device(dd)) {
+        return std::wstring(dd.DeviceName);
+      }
+    }
+    return std::wstring();
+  }
+
+  static void fluxlink_ensure_persistent_headless_vda() {
+    if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
+      return;
+    }
+    if (!fluxlink_headless_vda_enabled() || fluxlink_has_active_physical_monitor()) {
+      if (g_persistent_vda_active) {
+        VDISPLAY::removeVirtualDisplay(kFluxLinkHeadlessGuid);
+        g_persistent_vda_active = false;
+        BOOST_LOG(info) << "FluxLink: detached persistent headless virtual display (physical display or policy off)";
+      }
+      return;
+    }
+    auto existing = fluxlink_find_active_sudovda_name();
+    if (!existing.empty()) {
+      g_persistent_vda_active = true;
+      return;
+    }
+    if (!config::video.adapter_name.empty()) {
+      VDISPLAY::setRenderAdapterByName(platf::from_utf8(config::video.adapter_name));
+    }
+    auto created = VDISPLAY::createVirtualDisplay(
+      "fluxlink-headless-vda",
+      "FluxLink-Headless",
+      1920,
+      1080,
+      60000,
+      kFluxLinkHeadlessGuid
+    );
+    if (!created.empty()) {
+      g_persistent_vda_active = true;
+      BOOST_LOG(info) << "FluxLink: persistent headless virtual display ready at " << created;
+    }
+  }
+#else
+  bool is_vdisplay_ready() {
+    return false;
+  }
+#endif""",
+        "process.cpp add persistent headless virtual display helpers and is_vdisplay_ready()",
+    )
+
+    replace_exact(
+        proc_path,
+        """        memcpy(&launch_session->display_guid, &device_uuid, sizeof(GUID));
+
+        int target_fps = launch_session->fps ? launch_session->fps : 60000;
+
+        if (target_fps < 1000) {
+          target_fps *= 1000;
+        }
+
+        if (config::video.double_refreshrate) {
+          target_fps *= 2;
+        }
+
+        std::wstring vdisplayName = VDISPLAY::createVirtualDisplay(
+          device_uuid_str.c_str(),
+          device_name.c_str(),
+          render_width,
+          render_height,
+          target_fps,
+          launch_session->display_guid
+        );""",
+        """        int target_fps = launch_session->fps ? launch_session->fps : 60000;
+
+        if (target_fps < 1000) {
+          target_fps *= 1000;
+        }
+
+        if (config::video.double_refreshrate) {
+          target_fps *= 2;
+        }
+
+        if (g_persistent_vda_active && fluxlink_has_active_physical_monitor()) {
+          VDISPLAY::removeVirtualDisplay(kFluxLinkHeadlessGuid);
+          g_persistent_vda_active = false;
+        }
+
+        std::wstring vdisplayName;
+        if (fluxlink_headless_vda_enabled() && !fluxlink_has_active_physical_monitor()) {
+          memcpy(&launch_session->display_guid, &kFluxLinkHeadlessGuid, sizeof(GUID));
+          vdisplayName = fluxlink_find_active_sudovda_name();
+          if (!vdisplayName.empty()) {
+            g_persistent_vda_active = true;
+            BOOST_LOG(info) << "FluxLink: reusing persistent headless virtual display " << vdisplayName;
+          } else {
+            vdisplayName = VDISPLAY::createVirtualDisplay(
+              "fluxlink-headless-vda",
+              "FluxLink-Headless",
+              render_width,
+              render_height,
+              target_fps,
+              kFluxLinkHeadlessGuid
+            );
+            g_persistent_vda_active = !vdisplayName.empty();
+          }
+        } else {
+          memcpy(&launch_session->display_guid, &device_uuid, sizeof(GUID));
+          vdisplayName = VDISPLAY::createVirtualDisplay(
+            device_uuid_str.c_str(),
+            device_name.c_str(),
+            render_width,
+            render_height,
+            target_fps,
+            launch_session->display_guid
+          );
+        }""",
+        "process.cpp reuse persistent headless virtual display on execute",
+    )
+
+    replace_exact(
+        proc_path,
+        """    bool used_virtual_display = vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK && _launch_session && _launch_session->virtual_display;
+    if (used_virtual_display) {
+      if (VDISPLAY::removeVirtualDisplay(_launch_session->display_guid)) {
+        BOOST_LOG(info) << "Virtual Display removed successfully";
+      } else if (this->virtual_display) {
+        BOOST_LOG(warning) << "Virtual Display remove failed";
+      } else {
+        BOOST_LOG(warning) << "Virtual Display remove failed, but it seems it was not created correctly either.";
+      }
+    }""",
+        """    bool used_virtual_display = vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK && _launch_session && _launch_session->virtual_display;
+    if (used_virtual_display) {
+      bool is_persistent_guid = std::memcmp(&_launch_session->display_guid, &kFluxLinkHeadlessGuid, sizeof(GUID)) == 0;
+      bool keep_persistent = g_persistent_vda_active && is_persistent_guid && fluxlink_headless_vda_enabled() && !fluxlink_has_active_physical_monitor();
+      if (keep_persistent) {
+        BOOST_LOG(info) << "FluxLink: keeping persistent headless virtual display alive";
+      } else {
+        if (VDISPLAY::removeVirtualDisplay(_launch_session->display_guid)) {
+          BOOST_LOG(info) << "Virtual Display removed successfully";
+        } else if (this->virtual_display) {
+          BOOST_LOG(warning) << "Virtual Display remove failed";
+        } else {
+          BOOST_LOG(warning) << "Virtual Display remove failed, but it seems it was not created correctly either.";
+        }
+        if (is_persistent_guid) {
+          g_persistent_vda_active = false;
+        }
+      }
+    }""",
+        "process.cpp preserve persistent headless virtual display across disconnects",
+    )
+
+    replace_exact(
+        proc_path,
+        """    size_t fail_count = 0;
+    while (fail_count < 5 && vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
+      initVDisplayDriver();
+      if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+        break;
+      }
+
+      fail_count += 1;
+      std::this_thread::sleep_for(1s);
+    }""",
+        """    size_t fail_count = 0;
+    while (fail_count < 3 && vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
+      initVDisplayDriver();
+      if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+        break;
+      }
+
+      fail_count += 1;
+      std::this_thread::sleep_for(500ms);
+    }
+    if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+      fluxlink_ensure_persistent_headless_vda();
+    }""",
+        "process.cpp faster startup retry and ensure persistent headless VDA on refresh",
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("Usage: apply-patch.py <apollo-source-root>", file=sys.stderr)
@@ -1625,6 +1969,7 @@ def main() -> int:
         patch_sudovda_inactive_activation,
         patch_video_encoder_resilience,
         patch_nvhttp_pair_safety,
+        patch_headless_persistent_vda,
     ]
     for step in steps:
         step(root)
