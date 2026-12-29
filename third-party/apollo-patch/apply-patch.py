@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Apply FluxLink white-label, trayless, web-UI-disabled patches to Apollo v0.4.6."""
 
+import os
 import shutil
+import subprocess
 from pathlib import Path
 import sys
 
@@ -1937,6 +1939,34 @@ def patch_headless_persistent_vda(root: Path) -> None:
     )
 
 
+def ensure_msys2_ucrt64_libatomic() -> None:
+    if os.environ.get("MSYSTEM") != "UCRT64":
+        return
+    pacman = shutil.which("pacman")
+    if not pacman:
+        return
+    probe = subprocess.run(
+        [pacman, "-Q", "mingw-w64-ucrt-x86_64-libatomic"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if probe.returncode == 0:
+        return
+    print("Installing missing MSYS2 package: mingw-w64-ucrt-x86_64-libatomic")
+    subprocess.run(
+        [
+            pacman,
+            "--noconfirm",
+            "-Sy",
+            "--needed",
+            "--overwrite",
+            "*",
+            "mingw-w64-ucrt-x86_64-libatomic",
+        ],
+        check=True,
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("Usage: apply-patch.py <apollo-source-root>", file=sys.stderr)
@@ -1945,6 +1975,8 @@ def main() -> int:
     if not root.is_dir():
         print(f"Source root not found: {root}", file=sys.stderr)
         return 2
+
+    ensure_msys2_ucrt64_libatomic()
 
     steps = [
         patch_constants_cmake,
