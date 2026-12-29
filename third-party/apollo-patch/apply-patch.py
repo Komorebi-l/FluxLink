@@ -1959,8 +1959,6 @@ def ensure_msys2_ucrt64_libatomic() -> None:
             "--noconfirm",
             "-Sy",
             "--needed",
-            "--overwrite",
-            "*",
             "mingw-w64-ucrt-x86_64-libatomic",
         ],
         check=True,
